@@ -46,6 +46,7 @@
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/count_check.h"
 #include "nnsdk/watch.h"
+#include "nnsdk/nvn/filters.h"
 #include "nnsdk/nvn/fsr.h"
 #include "nnsdk/nvn/hud.h"
 #include "nnsdk/nvn/lsfg/framegen.h"
@@ -57,8 +58,12 @@
 #include "nnsdk/nvn/shaders/spirv.h"
 #include "nvn_traductor_huella.h"  // NVN_TRADUCTOR_HUELLA: los registros del precalentado son de este traductor
 #include "nnsdk/ini.h"
+#include "nnsdk/nvn/hud_parts.h"
 
 namespace nvn {
+
+extern std::atomic<float> g_picture_aspect;  // (the shape the picture is shown at: picture_rect)
+extern std::atomic<float> g_output_aspect;   // (the shape of the game's frame)
 
 namespace {
 
@@ -758,6 +763,22 @@ public:
     // reservar ni soltar memoria en cada cambio (cada arena guarda sus trozos para su siguiente turno). El viejo
     // solo espera a la GPU unos pocos envíos (nada nuevo lo enlaza), así que dos bastan.
     static constexpr VkDeviceSize kGenerationLimit = 256ull << 20;
+    // Phones of 8 GB or less: 128 MB each. A generation fills in hundreds of frames, not one, so it only changes
+    // twice as often; the 270 MB it saves is what such a phone runs out of after a few hunts (a Mali-G615 with
+    // 400-600 MB available and the cache at 544 MB, killed for memory)
+    static VkDeviceSize generation_limit() {
+        static const VkDeviceSize limit = [] {
+            long long kb = 0;
+            if (FILE* f = fopen("/proc/meminfo", "r")) {
+                if (fscanf(f, "MemTotal: %lld kB", &kb) != 1) kb = 0;
+                fclose(f);
+            }
+            const bool small = kb > 0 && kb <= 9ll * 1024 * 1024;
+            NVN_LOG("vertex cache: %s MB generations (%lld MB of RAM)\n", small ? "128" : "256", kb >> 10);
+            return small ? kGenerationLimit / 2 : kGenerationLimit;
+        }();
+        return limit;
+    }
     // Lleno, lo nuevo se copia en cada draw (al staging) hasta el cambio de generación (o el vaciado): como mucho
     // uno cada tantos frames, para que lo que no cabe no tire en cada frame lo que sí cabe. Sin generaciones el
     // vaciado solo puede hacerse con la GPU parada: el envío en curso se parte (al cargar la fábrica un solo envío
@@ -835,7 +856,7 @@ public:
     }
     bool needs_reset(uint64_t frame) const { return full_ && frame >= reset_frame_ + kResetEvery; }
     VkDeviceSize bytes() const { return gens_[0].arena.bytes() + gens_[1].arena.bytes(); }  // perfil
-    void set_generations(bool on) { limit_ = on ? kGenerationLimit : kArenaLimit; }
+    void set_generations(bool on) { limit_ = on ? generation_limit() : kArenaLimit; }
     // Con generaciones, entre draws (nadie guarda punteros a entradas): si toca, lo de ahora se queda para la GPU
     // hasta el envío `last_submit` (el que se está grabando) y se sigue en la otra generación, vacía. Las entradas
     // se olvidan (también lo dinámico, como al vaciar) y se vuelven a copiar al usarse. false si la otra
@@ -948,7 +969,7 @@ private:
     };
     Generation gens_[2];
     int active_ = 0;
-    VkDeviceSize limit_ = kGenerationLimit;
+    VkDeviceSize limit_ = generation_limit();
     bool full_ = false;  // se rechazó una copia por falta de sitio
     uint64_t reset_frame_ = 0;
 };
@@ -977,8 +998,14 @@ struct QueueState {
     const ProgramStage* stages[kStages] = {};  // por nvnshader::Stage
     uint64_t stage_generation[kStages] = {};
     // NVN stage bits (BindProgram) whose bound program has a stage still translating in the background
-    // (translate_or_queue): draws wait until it's ready.
+    // (translate_or_queue): draws wait until it's ready, or translate it themselves (pending_shaders_wait).
     uint32_t pending_stages = 0;
+    struct PendingShader {
+        ProgramStage* stage;
+        uint64_t generation;
+        uint32_t bits;  // the BindProgram's stage bits
+    };
+    std::vector<PendingShader> pending_shaders;
     BlendState blend[8]{};
     ColorState color{};
     ChannelMaskState masks{0xFFFFFFFF};
@@ -1188,6 +1215,8 @@ private:
     void finish();
     void apply(const Command& c);
     void draw(const cmd::Draw& d);
+    void draw_unmoved(const cmd::Draw& d);
+    bool pending_shaders_ready();
     void clear_color(const cmd::ClearColor& c);
     void clear_depth_stencil(const cmd::ClearDepthStencil& c);
     void clear_texture(const cmd::ClearTexture& c);
@@ -1314,6 +1343,9 @@ private:
     bool resolve_texture(Stage s, const Resource& r, Texture*& tex, TextureViewDesc& v, Sampler*& smp);
     bool resolve_bindless(Stage s, const Resource& r, Texture*& tex, TextureViewDesc& v, Sampler*& smp);
     bool resolve_image(Stage s, const ProgramStage& ps, const Resource& r, Texture*& tex, TextureViewDesc& v);
+    // A texture or image bound with an integer format: noted for its shader (note_integer_texture), once
+    void check_integer(const ProgramStage& ps, const Resource& r, const Texture& t, const TextureViewDesc& v);
+    std::unordered_set<uint64_t> integer_seen_;
     // Vista de storage de la textura con el tipo que declara el shader (Shader::TextureType), o la de reserva
     // (dummy_storage_) si no se puede enlazar así.
     VkImageView storage_view(Texture* t, const TextureViewDesc& v, uint32_t texture_type);
@@ -1372,6 +1404,11 @@ private:
     std::unordered_set<uint64_t> cutout_meshes_;
     static constexpr uint32_t kDepthEqual = 3, kDepthLequal = 4, kDepthGequal = 7;  // NVNdepthFunc  // DEPURACIÓN: al acabar el frame trazado, quién lee el primer contador condicional
     std::vector<std::pair<Texture*, uint32_t>> tex_dumps_;  // DEPURACIÓN: texturas por volcar (NIER_VOLCAR_TEX)
+    // Captures: the 3D textures compute shaders write (the lights' grid and probes), saved whole the first time a draw
+    // samples them after each write, so two captures show whether the lights' culling or the pass using it went wrong.
+    std::vector<std::pair<Texture*, uint32_t>> volume_dumps_;
+    std::unordered_set<uint32_t> compute_volumes_, volumes_dumped_;
+    uint32_t volume_seq_ = 0;
     // DEPURACIÓN (<datos>/verbose_log): estado pequeño (≤ 64 bytes) que escriben los compute (la exposición automática de MH
     // Rise y su historial): cada 30 frames su valor en la GPU y en la memoria del juego, y tras cada compactación, para
     // ver cada cuánto se mide, si converge y si se pierde.
@@ -1431,6 +1468,7 @@ private:
         const char* from = "";
         uint32_t words = 0;  // cuántas palabras suyas se registran
         VkDescriptorBufferInfo bound{};  // lo que se enlazó (para volcar lo que ve la GPU: los espejos no están mapeados)
+        const uint8_t* snapshot = nullptr;
     };
     bool read_after_dumped_ = false;  // ya se volcaron las entradas del primer dispatch que dejó NaN
     void dump_gpu_buffer(const VkDescriptorBufferInfo& b, uint64_t size, const std::string& file);
@@ -2059,6 +2097,7 @@ private:
         // antes de pasar a la huella.
         bool watched = false;
         std::vector<uint64_t> watch_keys;
+        uint64_t revision = 0;  // a new one each time the GPU's contents change (gather_snapshots_), even within a submit
     };
     // Vigilancia de overlays (en vivo, con watch_overlays; apagada por defecto): cada overlay que se usa en un frame se
     // revisaba con la huella de su rango entero (los que escriben los compute miden megas). Vigilado, sin páginas escritas
@@ -2078,6 +2117,19 @@ private:
     // Overlays de la GPU que un rango nuevo solapa solo en parte: se parten en vez de tirarse (merge_overlays).
     // <datos>/no_split_overlays (en vivo): como antes, se tiran y lo suyo sale de la memoria del juego.
     bool split_overlays_ = true;
+    // <datos>/no_gather_vertex_streams (live): the old way, a stream the GPU wrote only in part is read from the game's memory.
+    bool gather_vertex_streams_ = true;
+    bool mixed_snapshot_off_ = false;
+    // Every stream merge or copy ends the render pass (the barrier and the copies go outside it; on a tiler that means
+    // storing and reloading the attachments), so there are caps: per frame (merges and copies together), in bytes of
+    // copies, and per window. Past a cap the draw reads the game's memory as before. Merges already count in "perfil
+    // overlays"; copies and skipped ones get their own line.
+    static constexpr uint32_t kGatherMaxPerFrame = 16;
+    static constexpr uint64_t kGatherMaxBytesPerFrame = 24ull << 20;
+    static constexpr VkDeviceSize kGatherWindowMax = 4ull << 20;
+    uint64_t gather_frame_ = UINT64_MAX, gather_frame_bytes_ = 0;
+    uint32_t gather_frame_count_ = 0;
+    uint64_t prof_gather_ = 0, prof_gather_streams_ = 0, prof_gather_bytes_ = 0, prof_gather_capped_ = 0;
     static constexpr uint64_t kMergeReadMax = 1ull << 20;  // unión por una lectura: hasta esto
     // Perfil (con registro, en "perfil overlays"): overlays escritos por la GPU tirados, por motivo (erase_reason; su
     // texto, el mismo que el de '[vigía] se tira el overlay'), y uniones y parches parciales. Siempre se cuentan, sin el
@@ -2119,6 +2171,7 @@ private:
         --it;
         if (address >= it->first + it->second.size) return;
         it->second.written = submitted_.load(std::memory_order_relaxed) + 1;
+        it->second.revision = ++overlay_revision_;
         it->second.writers |= writer;
         note_gpu_write_vs_mirrors(it->first, it->second.size, writer == kWrittenByCompute ? "SSBO de compute" : "SSBO de un draw");
         if (vigilar_nan_) {  // DEPURACIÓN
@@ -2230,6 +2283,8 @@ private:
     uint64_t pool_memo_generation_ = ~0ull;
     int pool_memo_next_ = 0;
     void reap_mirrors();
+    void trim_memory();
+    uint64_t trim_frame_ = 0;
     // Cuántos overlays tocan cada bloque de 64 KB (por hash: una colisión solo hace mirar el mapa). Casi todas las
     // búsquedas fallan, y así se descartan sin recorrer el mapa. Todo cambio de overlays_ pasa por aquí.
     uint32_t overlay_filter_[1 << 16] = {};
@@ -2346,7 +2401,7 @@ private:
     void prepare_draw_overlays();
     // Lo mismo antes de los descriptores de un dispatch: una unión en su bucle tiraría el overlay al que apunta el
     // descriptor ya grabado de otro SSBO del mismo dispatch (lo que escribiera ahí se perdería).
-    void prepare_dispatch_overlays();
+    uint32_t prepare_dispatch_overlays();
     void wb_reference(uint64_t address, uint64_t size);  // con wb_mutex_
     // CopyBuffer/ClearBuffer/UpdateBuffer de la CPU: el overlay que contiene entero [address, address+size) y sigue al
     // día con la memoria del juego (mirado ANTES de escribirla), o overlays_.end().
@@ -2360,10 +2415,44 @@ private:
     std::vector<uint64_t> overlays_before_cpu_write(uint64_t address, uint64_t size);
     void cpu_wrote_partial(const std::vector<uint64_t>& kept, uint64_t address, uint64_t size);
     // CopyBuffer cuyo origen está en un overlay: copia en la GPU a un overlay del destino.
-    bool copy_from_overlay(uint64_t src, uint64_t dst, uint64_t size);
+    enum class BufferCopySource { Guest, Snapshot, Copied, Error };
+    BufferCopySource copy_from_overlay(uint64_t src, uint64_t dst, uint64_t size, std::vector<uint8_t>& snapshot);
     // [address, address+size) con lo que haya de la GPU encima de la memoria del juego, en un buffer temporal
     // (argumentos indirectos escritos solo en parte por la GPU). false si ningún overlay lo toca.
     bool gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer, VkDeviceSize* offset, const uint8_t** host = nullptr);
+    // Like gather_overlays, with the contract the mixed-buffer code needs: true with a null buffer when no overlay touches the
+    // range (the guest memory is the whole truth: no copy, no barrier), true with the buffer when it joined guest memory and
+    // the GPU's parts, false only when it couldn't (no staging). gather_overlays returns false for "nothing to join".
+    bool gather_mixed(uint64_t address, uint64_t size, VkBuffer* buffer, VkDeviceSize* offset, const uint8_t** host);
+    // <datos>/no_mixed_snapshot (live): the read-only SSBOs a compute reads that the GPU wrote only in part and the CopyBuffer
+    // sources like that are joined into a snapshot (exact, but a copy each time); with it, the old merge. Ranges over
+    // kMixedSnapshotMax always take the old merge: a copy of a big buffer on every dispatch costs more than it fixes.
+    static constexpr uint64_t kMixedSnapshotMax = 4u << 20;
+    // gather_overlays split in three, so all the streams of one draw share a single pair of barriers.
+    using GatherParts = std::vector<std::pair<const Overlay*, uint64_t>>;  // overlay and where its range starts
+    struct GatherJob {
+        uint32_t stream = 0;
+        uint64_t address = 0, size = 0;
+        GatherParts parts;
+        Staging::Alloc al{};
+        bool keep = false;            // kept for the next draws (gather_snapshots_): its range is watched
+        std::vector<uint64_t> pages;  // (then its watch keys, as of its copy)
+    };
+    bool gather_collect(uint64_t address, uint64_t size, GatherParts* parts);  // false: no overlay touches the range
+    // A stream copied for a draw (step 3 of the vertex gathering) is kept for the rest of the command buffer: the next
+    // draw that reads the same range takes it as it is while neither the game's pages (watched) nor the GPU's parts
+    // (their revisions) changed. Crowds (Buddy Plaza, Narwa's fight) drew the same mixed streams draw after draw, each
+    // copy ending the render pass. After yun-wulian's reuse of mixed snapshots.
+    struct GatherSnapshot {
+        Staging::Alloc al{};
+        std::vector<uint64_t> pages;                           // the watch keys of its range
+        std::vector<std::pair<uint64_t, uint64_t>> parts;      // each part's start and revision
+    };
+    std::map<std::pair<uint64_t, uint64_t>, GatherSnapshot> gather_snapshots_;
+    bool gather_snapshot_current(GatherSnapshot& snap, const GatherJob& job);
+    uint64_t overlay_revision_ = 0;
+    uint64_t prof_gather_reused_ = 0;
+    void gather_emit(const GatherJob& job);                                     // the copies; the caller does the barriers
     uint64_t submit_index_ = 0;  // envíos ejecutados: la caché de vértices revisa una vez por envío
     std::vector<Texture*> frame_targets_, frame_uploads_;  // para los volcados de depuración
     void dump(Texture& t, const std::string& name, uint32_t layer = 0, int forced_mip = -1);
@@ -2469,6 +2558,35 @@ private:
     // Frame trazado: el que sigue a la aparición de <datos>/trazar (se borra al verlo); ninguno si no.
     uint64_t trace_frame_ = UINT64_MAX;
     int traced_draws_ = 0;
+    // The HUD probe (mhr.ini hud_probe_hide = "12-20,33"): the draws of each frame are numbered in the order they are
+    // issued, the trace (<data>/trazar) prints each one's number, and the draws listed here are not drawn. Hiding a
+    // range and looking at the screen says which element those draws are; see docs/hud-probe.md.
+    std::vector<std::pair<uint32_t, uint32_t>> probe_hide_;
+    uint32_t probe_index_ = 0;
+    uint32_t probe_tail_skip_ = 0, probe_tail_count_ = 0;
+    // The HUD layout (hud_parts.h): the pieces the player moved, from mhr.ini, and the element moved for the draw
+    // under way (put back as the draw ends, so the game's own value is what the next draw starts from)
+    std::vector<hud::Piece> hud_pieces_;
+    long long hud_stamp_ = -1;
+    bool hud_layout_on_ = false, hud_editing_ = false, hud_target_logged_ = false;
+    std::vector<hud::Element> hud_drawn_;  // (while the editor is open: this frame's elements, for hud_pieces.txt)
+    hud::Box hud_run_;                     // the run the last element was in, and its piece (-1: none)
+    int hud_run_piece_ = -1;
+    float hud_squeeze_ = 1.0f;     // Wide screen: the interface narrowed by this, as the picture is stretched by it
+    bool hud_ui_wide_ = false;     // The game draws its interface into a target of the picture's shape (the window patch)
+    float hud_run_squeeze_x_ = 0;  // (the point the run it is in narrows toward, once its first piece set it)
+    bool hud_run_sided_ = false;
+    float hud_canvas_width_ = 1920.0f;  // (the interface's canvas, for the editor: wider when the game lays it out wide)
+    struct HudRestore {
+        float* matrix = nullptr;
+        float saved[hud::kMatrixFloats];
+    } hud_restore_;
+    void apply_render_targets(const cmd::SetRenderTargets& v);
+    bool vertex_bounds(const cmd::Draw& d, float lo[3], float hi[3]) const;
+    void move_hud_element(const cmd::Draw& d);
+    void restore_hud_element();
+    void load_hud_layout(const nnsdk::ini::Values& values);
+    void refresh_probe_hide();
     // Perfil: tiempo total en run() (incluye la espera a la GPU) y en las esperas a la GPU.
     uint64_t prof_run_us_ = 0, prof_gpu_wait_us_ = 0, prof_submits_ = 0, prof_draws_ = 0;
     // Los tramos de cada draw (~12 relojes por draw) solo se miden en uno de cada kProfileEvery frames; el log
@@ -2591,6 +2709,10 @@ private:
 
 public:
     uint64_t frame_ = 0;
+    // The HUD probe's counters, read when a frame ends: draws issued this frame, last frame's total (for counting back
+    // from the end), and how many were left out
+    uint32_t probe_draw_ = 0, probe_total_ = 0, probe_hidden_ = 0;
+    void end_hud_frame();  // (the HUD layout, hud_parts.h)
     uint64_t frame_run_ns_ = 0;  // los envíos de este frame (para g_drop_stats al presentar)
     int64_t game_gpu_ns() const { return frame_gpu_ns_.load(std::memory_order_relaxed); }
 
@@ -2754,6 +2876,7 @@ void Executor::begin() {
         wait_slot(f);  // su staging y sus descriptores ya no los lee la GPU
     }
     const size_t used_chunks = f.staging.used_chunks();
+    gather_snapshots_.clear();  // (their copies are in the staging that goes now)
     f.staging.reset();
     f.staging.trim(std::max<size_t>(used_chunks, 1), kStagingChunk);
     // El tope de staging es por envío: los demás contextos guardaban su pico hasta reutilizarse (6 x 128 MB).
@@ -2779,6 +2902,7 @@ void Executor::begin() {
         buffer_cache_.reap(completed_.load(std::memory_order_acquire), generations_);
         reap_retired();
         reap_mirrors();
+        trim_memory();
     }
     while (f.pools.size() > kKeptDescriptorPools) {  // como el staging: no guardar el pico de un envío enorme
         vkDestroyDescriptorPool(vk()->device, f.pools.back(), nullptr);
@@ -2992,6 +3116,7 @@ void Executor::compact_overlays() {
         const VkDeviceSize skew = k.address & 255;
         memcpy(a.data + skew, k.bytes.data(), k.bytes.size());
         Overlay& o = overlays_[k.address];
+        o.revision = ++overlay_revision_;
         o.buffer = a.buffer;
         o.offset = a.offset + skew;
         o.data = a.data + skew;
@@ -3707,6 +3832,8 @@ void Executor::read_flags() {
     keep_gpu_overlays_ = !NVN_FLAG("no_keep_overlays");
     merge_reads_ = !NVN_FLAG("no_merge_reads");
     split_overlays_ = !NVN_FLAG("no_split_overlays");
+    gather_vertex_streams_ = !NVN_FLAG("no_gather_vertex_streams");
+    mixed_snapshot_off_ = NVN_FLAG("no_mixed_snapshot");
     vigilar_nan_ = NVN_FLAG("watch_nan");  // DEPURACIÓN
     trace_on_print_ = NVN_FLAG("trace_print");  // DEPURACIÓN
     read_after_ = NVN_FLAG("read_after_dispatch");  // DEPURACIÓN
@@ -3743,6 +3870,22 @@ void Executor::read_flags() {
 
 // --- Estado ---
 
+void Executor::apply_render_targets(const cmd::SetRenderTargets& v) {
+    // Los mismos targets con las mismas vistas: el pase abierto sigue (NieR vuelve a enlazar los suyos).
+    const bool same = opt_.rt_igual && same_targets(v, st_.rt);
+    if (same && in_render_pass_ && !st_.rt_dirty) prof_rt_kept_++;
+    // merged_passes: otros targets cuyos adjuntos están todos en el pase abierto: sigue, con las máscaras de los
+    // que no son suyos a cero.
+    const bool within = !same && merge_passes_ && in_render_pass_ && !st_.rt_dirty && targets_within(v, cur_pass_rt_);
+    st_.rt = v;
+    if (within) {
+        rp_keep_masks_ = keep_masks_for(v);
+        prof_rt_merged_++;
+    } else if (!same) {
+        st_.rt_dirty = true;
+    }
+}
+
 void Executor::apply(const Command& c) {
     cur_command_ = &c;
     if (frame_ == trace_frame_) trace_counts_[c.index()]++;
@@ -3750,19 +3893,7 @@ void Executor::apply(const Command& c) {
         [&](const auto& v) {
             using T = std::decay_t<decltype(v)>;
             if constexpr (std::is_same_v<T, cmd::SetRenderTargets>) {
-                // Los mismos targets con las mismas vistas: el pase abierto sigue (NieR vuelve a enlazar los suyos).
-                const bool same = opt_.rt_igual && same_targets(v, st_.rt);
-                if (same && in_render_pass_ && !st_.rt_dirty) prof_rt_kept_++;
-                // merged_passes: otros targets cuyos adjuntos están todos en el pase abierto: sigue, con las máscaras de los
-                // que no son suyos a cero.
-                const bool within = !same && merge_passes_ && in_render_pass_ && !st_.rt_dirty && targets_within(v, cur_pass_rt_);
-                st_.rt = v;
-                if (within) {
-                    rp_keep_masks_ = keep_masks_for(v);
-                    prof_rt_merged_++;
-                } else if (!same) {
-                    st_.rt_dirty = true;
-                }
+                apply_render_targets(v);
             } else if constexpr (std::is_same_v<T, cmd::ClearColor>) {
                 clear_color(v);
             } else if constexpr (std::is_same_v<T, cmd::ClearDepthStencil>) {
@@ -3786,6 +3917,8 @@ void Executor::apply(const Command& c) {
                     if (v.stages & (1 << b)) st_.stages[static_cast<int>(kBits[b])] = nullptr;
                 if (v.stages & 32) st_.compute = nullptr;
                 st_.pending_stages &= ~static_cast<uint32_t>(v.stages);
+                std::erase_if(st_.pending_shaders,
+                              [&](const QueueState::PendingShader& p) { return (p.bits & static_cast<uint32_t>(v.stages)) != 0; });
                 // El compute va aparte: st_.stages solo lleva las etapas del pipeline gráfico.
                 if (v.program)
                     for (ProgramStage& ps : v.program->stages)
@@ -3796,6 +3929,7 @@ void Executor::apply(const Command& c) {
                                 LoadTimer timer(*this, kLdShader);  // solo la primera vez (traducir o de la caché)
                                 if (translate_or_queue(ps) == 1) {
                                     st_.pending_stages |= static_cast<uint32_t>(v.stages) & 31u;
+                                    st_.pending_shaders.push_back({&ps, v.program->generation, static_cast<uint32_t>(v.stages) & 31u});
                                     return false;
                                 }
                                 return ps.module != VK_NULL_HANDLE;
@@ -3944,14 +4078,22 @@ void Executor::apply(const Command& c) {
                             (unsigned long long)v.size);
                 // Si el origen lo escribió la GPU (overlay), la copia se hace en la GPU: p. ej. NieR copia el número
                 // de balas que cuenta un compute al instanceCount de un draw indirecto.
-                if (copy_from_overlay(v.src, v.dst, v.size)) {
+                if (!v.size || v.src == v.dst) return;
+                std::vector<uint8_t> snapshot;
+                const auto source = copy_from_overlay(v.src, v.dst, v.size, snapshot);
+                if (source == BufferCopySource::Error) {
+                    NVN_LOG("CopyBuffer failed: %#llx -> %#llx (%llu bytes)\n", (unsigned long long)v.src,
+                            (unsigned long long)v.dst, (unsigned long long)v.size);
+                    return;
+                }
+                if (source == BufferCopySource::Copied) {
                     copied_.clear();
                     drop_bindless(v.dst, v.size);
                     return;
                 }
                 // Los buffers son memoria del juego: la copia de la GPU es una copia de memoria aquí (y, si cae entera
                 // dentro de un overlay, también en él: patch_overlay).
-                if (vigilar_nan_) {  // DEPURACIÓN: ¿había algo de la GPU en el origen que no se copia?
+                if (vigilar_nan_ && source == BufferCopySource::Guest) {  // DEPURACIÓN: ¿había algo de la GPU en el origen que no se copia?
                     char b[96];
                     snprintf(b, sizeof b, "CopyBuffer de la CPU a %#llx (%llu bytes)", static_cast<unsigned long long>(v.dst),
                              static_cast<unsigned long long>(v.size));
@@ -3961,7 +4103,8 @@ void Executor::apply(const Command& c) {
                 auto keep = overlay_containing(v.dst, v.size);  // antes de escribir: ¿sigue valiendo?
                 const std::vector<uint64_t> partial =
                     keep == overlays_.end() ? overlays_before_cpu_write(v.dst, v.size) : std::vector<uint64_t>{};
-                memmove(reinterpret_cast<void*>(v.dst), reinterpret_cast<const void*>(v.src), v.size);
+                const void* bytes = source == BufferCopySource::Snapshot ? snapshot.data() : reinterpret_cast<const void*>(v.src);
+                memmove(reinterpret_cast<void*>(v.dst), bytes, v.size);
                 cpu_wrote_mirrors(v.dst, v.size);
                 if (keep != overlays_.end()) {
                     patch_overlay(keep, v.dst, v.size);
@@ -4049,6 +4192,7 @@ void Executor::apply(const Command& c) {
 // --- Imágenes ---
 
 bool Executor::ensure_image(Texture& t, VkCommandBuffer cmd) {
+    t.used_frame = frame_;
     if (t.image) return true;
     if (t.vk_failed || frame_ < t.retry_frame) return false;
     LoadTimer timer(*this, kLdImage);
@@ -6351,6 +6495,8 @@ bool Executor::resolve_texture(Stage s, const Resource& r, Texture*& tex, Textur
                    " max " + std::to_string(mx);
         }
         const char* to_dump = frame_ == trace_frame_ ? debug_var("NIER_VOLCAR_TEX", trace_frame_) : nullptr;  // fichero o entorno
+        if (tex && frame_ == trace_frame_ && compute_volumes_.count(texture_id) && volumes_dumped_.insert(texture_id).second)
+            volume_dumps_.emplace_back(tex, texture_id);
         if (tex && to_dump && *to_dump &&  // DEPURACIÓN: volcar esas texturas
             (std::string(",") + to_dump + ",").find("," + std::to_string(texture_id) + ",") != std::string::npos &&
             std::find(tex_dumps_.begin(), tex_dumps_.end(), std::make_pair(tex, texture_id)) == tex_dumps_.end())
@@ -6704,6 +6850,25 @@ void Executor::drop_bindless(uint64_t address, uint64_t size) {
 // offset) es la k-ésima ranura enlazada. Sirve tal cual con una sola imagen (el caso de MH Rise: compute, ranura 0)
 // aunque la base de la tabla no fuera la supuesta. El handle es el id del pool de texturas (RegisterImage lo guarda
 // ahí, como RegisterTexture).
+void Executor::check_integer(const ProgramStage& ps, const Resource& r, const Texture& t, const TextureViewDesc& v) {
+    VkFormat f = t.vk_format;
+    if (v.flags & kViewFormat)
+        if (const FormatInfo* info = format_info(v.format)) f = info->vk;
+    switch (f) {
+        case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+        case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R32_UINT:
+        case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT:
+            break;
+        default:
+            return;
+    }
+    const uint64_t key = ps.print * 0x9E3779B97F4A7C15ull ^ (uint64_t{r.cbuf_index} << 16 | r.cbuf_offset);
+    if (integer_seen_.insert(key).second) nvn::note_integer_texture(ps.print, r.cbuf_index, r.cbuf_offset);
+}
+
 bool Executor::resolve_image(Stage s, const ProgramStage& ps, const Resource& r, Texture*& tex, TextureViewDesc& v) {
     tex = nullptr;
     v = {};
@@ -6748,6 +6913,10 @@ bool Executor::resolve_image(Stage s, const ProgramStage& ps, const Resource& r,
     }
     if (tex && r.is_written && (tex->desc.target == kTargetCube || tex->desc.target == kTargetCubeArray))
         note_cube_write(*tex, v, "imagen de un shader", nullptr, ps.print, frame_);
+    if (tex && r.is_written && s == Stage::Compute && tex->desc.target == kTarget3D) {
+        compute_volumes_.insert(id);
+        volumes_dumped_.erase(id);  // written again: the next draw that samples it gets its own dump
+    }
     if (tex && r.is_written) {  // DEPURACIÓN: qué shader escribe qué textura (los volúmenes de luz que hace la GPU)
         static std::set<std::pair<uint64_t, uint32_t>> written;
         if (written.size() < 96 && written.insert({ps.print, id}).second)
@@ -6954,9 +7123,10 @@ struct GuardNote {
     char text[kGuardNote - 8];
 };
 // The list's first line. Bumped when a translator change can fix what crashed (2: the point size on ARM's driver; 3:
-// tessellation in its domain), so an older list is dropped and those pipelines are tried again, with the crash the
+// tessellation in its domain; 4: a run swiped away or killed for memory mid-build was counted as a driver crash, and
+// its pipelines left out for good: black textures), so an older list is dropped and those pipelines are tried again, with the crash the
 // last run left marked (it was the older translation too).
-constexpr const char* kSkipHeader = "pipeline_skip 3";
+constexpr const char* kSkipHeader = "pipeline_skip 4";
 struct Guard {
     std::atomic<uint64_t>* slots = nullptr;  // in the mapped file: the pipeline of each build in progress
     char* notes = nullptr;
@@ -7013,9 +7183,15 @@ Guard* guard() {
             if (m != MAP_FAILED) {
                 g->slots = static_cast<std::atomic<uint64_t>*>(m);
                 g->notes = static_cast<char*>(m) + kGuardSlots * sizeof(uint64_t);
+                // The run ended some other way than a crash (the player swiped it away from recent apps, the low memory killer
+                // took it, ...): whatever it was building then wasn't the driver dying
+                const bool benign = getenv("NIER_EXIT_BENIGN") != nullptr;
                 if (FILE* f = fopen(list.c_str(), "a")) {
                     for (int i = 0; i < kGuardSlots; i++)
-                        if (uint64_t id = g->slots[i].exchange(0); id && !older) {
+                        if (uint64_t id = g->slots[i].exchange(0); id && benign) {
+                            NVN_LOG("pipelines: the last run was cut short while building pipeline %016llx (not a crash): not skipped\n",
+                                    static_cast<unsigned long long>(id));
+                        } else if (id && !older) {
                             auto* note = reinterpret_cast<GuardNote*>(g->notes + i * kGuardNote);
                             note->text[sizeof note->text - 1] = 0;
                             fprintf(f, "%016llx\n", static_cast<unsigned long long>(id));
@@ -7748,8 +7924,8 @@ void Executor::trace_draw(const cmd::Draw& d) {
         rts += " capa " + std::to_string(st_.rt.depth_view.base_layer);
     const auto& v = st_.viewport;
     const auto& ds = st_.depth_stencil;
-    NVN_LOG("F draw prim %d n %d inst %d idx %d | rt[%d]%s depth %p | vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f | sc %s %d,%d %ux%u\n",
-            d.primitive, d.count, d.instances, d.index_type, st_.rt.count, rts.c_str(), static_cast<void*>(st_.rt.depth),
+    NVN_LOG("F draw #%u prim %d n %d inst %d idx %d | rt[%d]%s depth %p | vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f | sc %s %d,%d %ux%u\n",
+            probe_index_, d.primitive, d.count, d.instances, d.index_type, st_.rt.count, rts.c_str(), static_cast<void*>(st_.rt.depth),
             v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth, st_.scissor_set ? "on" : "off", st_.scissor.offset.x,
             st_.scissor.offset.y, st_.scissor.extent.width, st_.scissor.extent.height);
     NVN_LOG("F   masks 0x%08x blend_en 0x%x b0 %d/%d/%d/%d eq %d | depth t%d w%d f%d sten %d | cull %d front %d mode %d | attribs %zu streams %zu | reinicio %d 0x%x | ms %d a2c %d atest %d\n",
@@ -7792,6 +7968,11 @@ void Executor::trace_draw(const cmd::Draw& d) {
                 st_.streams[k].divisor, static_cast<unsigned long long>(vb.address),
                 static_cast<unsigned long long>(vb.size), from.c_str(), vals.c_str());
     }
+    // Where the draw puts its vertices (the HUD probe): the bounding box of the positions, when the first attribute is
+    // three floats in the first stream. The HUD's draws are flat quads in the game's 1280x720 canvas, so this says where
+    // on the screen, and at which depth (the layer), each one is.
+    if (float lo[3], hi[3]; vertex_bounds(d, lo, hi))
+        NVN_LOG("F   pos: x %.1f..%.1f y %.1f..%.1f z %.3f..%.3f\n", lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]);
     if (d.index_type >= 0 && d.index_address) {
         std::string vals;
         for (int i = 0; i < std::min(d.count, 8); i++) {
@@ -7802,6 +7983,195 @@ void Executor::trace_draw(const cmd::Draw& d) {
         }
         NVN_LOG("F   índices (%#llx):%s first %d base_vertex %d\n", static_cast<unsigned long long>(d.index_address),
                 vals.c_str(), d.first, d.base_vertex);
+    }
+}
+
+// The local box of a draw's vertices (the first attribute as three floats in the first stream), false if it has none
+bool Executor::vertex_bounds(const cmd::Draw& d, float lo[3], float hi[3]) const {
+    if (st_.attribs.empty() || st_.attribs[0].format != 0x22 || st_.attribs[0].stream != 0 || st_.streams.empty() ||
+        st_.streams[0].stride < 12 || !st_.vertex_buffers[0].address)
+        return false;
+    const BufferRange& vb = st_.vertex_buffers[0];
+    const uint32_t stride = st_.streams[0].stride;
+    for (int k = 0; k < 3; k++) lo[k] = 1e30f, hi[k] = -1e30f;
+    bool any = false;
+    for (int i = 0; i < d.count && i < 4096; i++) {
+        int64_t vertex = d.first + i;
+        if (d.index_type >= 0 && d.index_address) {
+            const uint32_t v = d.index_type == 0   ? reinterpret_cast<const uint8_t*>(d.index_address)[i]
+                               : d.index_type == 1 ? reinterpret_cast<const uint16_t*>(d.index_address)[i]
+                                                   : reinterpret_cast<const uint32_t*>(d.index_address)[i];
+            if ((d.index_type == 1 && v == 0xFFFF) || (d.index_type == 2 && v == 0xFFFFFFFFu)) continue;  // (restart)
+            vertex = int64_t{v} + d.base_vertex;
+        }
+        if (vertex < 0 || (uint64_t(vertex) + 1) * stride > vb.size) continue;
+        const float* p = reinterpret_cast<const float*>(vb.address + uint64_t(vertex) * stride);
+        if (!(std::fabs(p[0]) < 1e6f && std::fabs(p[1]) < 1e6f && std::fabs(p[2]) < 1e6f)) continue;  // (not a position)
+        for (int k = 0; k < 3; k++) lo[k] = std::min(lo[k], p[k]), hi[k] = std::max(hi[k], p[k]);
+        any = true;
+    }
+    return any;
+}
+
+// mhr.ini: hud_layout = 1, hud_piece.N (hud_parts.h), hud_editing (the editor is open). Read again only when the
+// file changed, so a piece keeps knowing whether it is on the screen.
+void Executor::load_hud_layout(const nnsdk::ini::Values& values) {
+    const long long stamp = nnsdk::ini::stamp();
+    if (stamp == hud_stamp_) return;
+    hud_stamp_ = stamp;
+    hud_layout_on_ = nnsdk::ini::on(values, "hud_layout", false);
+    const bool editing = nnsdk::ini::on(values, "hud_editing", false);
+    if (editing && !hud_editing_) hud_target_logged_ = false;  // (once each time the editor opens)
+    hud_editing_ = editing;
+    std::vector<hud::Piece> pieces;
+    for (int i = 0; i < hud::kMaxPieces; i++) {
+        const auto it = values.find("hud_piece." + std::to_string(i));
+        hud::Piece p;
+        if (it != values.end() && hud::parse_piece(it->second, &p)) pieces.push_back(std::move(p));
+    }
+    for (hud::Piece& p : pieces)  // (still on the screen if it was)
+        for (const hud::Piece& old : hud_pieces_)
+            if (!old.anchors.empty() && p.owns_anchor(old.anchors[0])) p.on_screen = old.on_screen;
+    std::sort(pieces.begin(), pieces.end(), [](const hud::Piece& a, const hud::Piece& b) { return a.box.area() < b.box.area(); });
+    hud_pieces_ = std::move(pieces);
+}
+
+// A draw of the game's 2D interface (its vertex shader, into the 1280x720 UI target, no depth): which piece its
+// element is in, and, if the player moved that piece, its world matrix moved for this draw only
+void Executor::move_hud_element(const cmd::Draw& d) {
+    hud_restore_.matrix = nullptr;
+    if (!hud_layout_on_ && !hud_editing_ && hud_squeeze_ == 1.0f) return;
+    const ProgramStage* vs = st_.stages[static_cast<int>(Stage::Vertex)];
+    if (!vs || vs->print != hud::kUiVertexPrint || st_.rt.depth || st_.rt.count < 1 || !st_.rt.colors[0]) return;
+    // The game's own interface target: 1280x720 handheld, 1920x1080 docked (TV mode), and wider at another aspect
+    // ratio. Its UI shader also draws into smaller ones (icons and the minimap put together off the screen): not those.
+    const uint32_t ui_w = static_cast<uint32_t>(st_.rt.colors[0]->desc.width);
+    const uint32_t ui_h = static_cast<uint32_t>(st_.rt.colors[0]->desc.height);
+    if ((ui_h != 720 && ui_h != 1080) || ui_w * 9 < ui_h * 16) {
+        if (hud_editing_ && !hud_target_logged_) {
+            hud_target_logged_ = true;
+            NVN_LOG("HUD editor: the interface draws into %ux%u, which isn't the screen's: those aren't moved\n", ui_w, ui_h);
+        }
+        return;
+    }
+    // Into a target wider than 16:9, the game fits its interface to that shape itself (each element's own width scaled
+    // back, its place kept to its side of the screen): nothing to narrow
+    // (learnt from the first frames with a wider picture, which are squeezed until then; the window patch is set at start)
+    hud_ui_wide_ = ui_w * 9 > ui_h * 16 + ui_h / 4;
+    if (!hud_layout_on_ && !hud_editing_ && hud_ui_wide_) return;
+    const BufferRange& u = st_.bindings[static_cast<int>(Stage::Vertex)].uniforms[0];
+    if (!u.address || u.size < (hud::kMatrixFloat + hud::kMatrixFloats + 1) * sizeof(float)) return;
+    float* m = reinterpret_cast<float*>(u.address) + hud::kMatrixFloat;
+    hud::Element element{{m[12], m[13]}, {}};
+    float lo[3], hi[3];
+    element.box = vertex_bounds(d, lo, hi) ? hud::element_box(m, lo[0], lo[1], hi[0], hi[1]) : hud::element_box(m, 0, 0, 0, 0);
+    if (hud_editing_ && hud_drawn_.size() < 2048) hud_drawn_.push_back(element);
+
+    // Its piece: the one with an anchor at its place, else the run it continues, else the smallest box on the screen
+    // that holds it (a monster's icon moving over the minimap)
+    int piece = -1;
+    for (size_t i = 0; i < hud_pieces_.size(); i++)
+        if (hud_pieces_[i].owns_anchor(element.place)) {
+            hud_pieces_[i].seen = true;
+            if (piece < 0) piece = static_cast<int>(i);
+        }
+    const bool same_run = !hud_run_.empty() && hud_run_.near(element.box, hud::kTouch);
+    if (piece < 0 && same_run) piece = hud_run_piece_;
+    if (piece < 0)
+        for (size_t i = 0; i < hud_pieces_.size(); i++)
+            if (hud_pieces_[i].on_screen && hud_pieces_[i].box.holds(element.place.x, element.place.y, hud::kBoxSlack)) {
+                piece = static_cast<int>(i);
+                break;
+            }
+    const bool backdrop = element.box.x1 - element.box.x0 >= hud::kBackdropWidth;
+    const bool full_screen = backdrop && element.box.x0 <= hud::kScreenEdge && element.box.x1 >= hud_canvas_width_ - hud::kScreenEdge;
+    if (same_run) {
+        hud_run_.add(element.box);
+    } else {
+        hud_run_ = element.box;
+        hud_run_sided_ = false;
+    }
+    if (!hud_run_sided_ && !backdrop) {  // (the side comes from the run's first piece that isn't a backdrop)
+        hud_run_squeeze_x_ = hud::squeeze_anchor(m[16] /* (the draw's kind: 30 is text) */, element.place);
+        hud_run_sided_ = true;
+    }
+    hud_run_piece_ = piece;
+    const bool moves = piece >= 0 && hud_layout_on_ && (hud_pieces_[piece].on_screen || hud_pieces_[piece].seen);
+    const float squeeze = hud_squeeze_;
+    const float across = reinterpret_cast<const float*>(u.address)[16];  // (the interface's projection: 2 / its width)
+    if (across > 0.0f) hud_canvas_width_ = 2.0f / across;
+    const bool squeezing = squeeze != 1.0f && !full_screen;
+    if (!moves && !squeezing) return;
+    memcpy(hud_restore_.saved, m, sizeof hud_restore_.saved);
+    hud_restore_.matrix = m;
+    if (moves) hud::place(m, hud_pieces_[piece]);
+    if (squeezing && !backdrop) hud::squeeze(m, hud_run_squeeze_x_, squeeze);
+    else if (squeezing) hud::shift(m, hud_run_squeeze_x_, squeeze);
+    copied_.invalidate(u.address, u.size);
+}
+
+void Executor::restore_hud_element() {
+    if (!hud_restore_.matrix) return;
+    memcpy(hud_restore_.matrix, hud_restore_.saved, sizeof hud_restore_.saved);
+    const BufferRange& u = st_.bindings[static_cast<int>(Stage::Vertex)].uniforms[0];
+    copied_.invalidate(u.address, u.size);
+    hud_restore_.matrix = nullptr;
+}
+
+// As a frame ends: which pieces were on the screen, and (while the editor is open) the frame's pieces for it
+void Executor::end_hud_frame() {
+    for (hud::Piece& p : hud_pieces_) p.on_screen = p.seen, p.seen = false;
+    // A change from the editor within a few frames: stat() on mhr.ini is cheap, the file is only read when it changed
+    if (frame_ % 3 == 0 && nnsdk::ini::stamp() != hud_stamp_) load_hud_layout(nnsdk::ini::read());
+    // How much the game's frame is stretched to the picture (none when the game renders at the picture's shape itself)
+    const float shape = g_picture_aspect.load(std::memory_order_relaxed) / g_output_aspect.load(std::memory_order_relaxed);
+    // Only a 16:9 interface stretched over a wider picture is narrowed back; when the game fits it to the window patch's
+    // shape itself, what it draws is left as it is
+    hud_squeeze_ = !hud_ui_wide_ && std::fabs(shape - 1.0f) > 0.01f ? shape : 1.0f;
+    hud_run_ = hud::Box();
+    hud_run_piece_ = -1;
+    hud_run_sided_ = false;
+    if (hud_editing_ && frame_ % 6 == 0 && !hud_drawn_.empty()) {
+        const std::string path = nnsdk::ini::data_dir() + "/hud_pieces.txt";
+        char canvas[64];
+        snprintf(canvas, sizeof canvas, "canvas %.0f\nsqueeze %.4f\n", hud_canvas_width_, hud_squeeze_);
+        const std::string text = canvas + hud::describe(hud::group(hud_drawn_));
+        if (FILE* f = fopen((path + ".tmp").c_str(), "w")) {
+            fwrite(text.data(), 1, text.size(), f);
+            fclose(f);
+            rename((path + ".tmp").c_str(), path.c_str());
+        }
+    }
+    hud_drawn_.clear();
+}
+
+// mhr.ini hud_probe_hide: draw numbers or ranges ("12-20,33") to leave out, live (read every 30 frames)
+void Executor::refresh_probe_hide() {
+    probe_hide_.clear();
+    const auto values = nnsdk::ini::read();
+    const auto tail = values.find("hud_probe_tail");  // "skip,count": counted back from the frame's last draw
+    unsigned skip = 0, count = 0;
+    if (tail != values.end()) sscanf(tail->second.c_str(), "%u,%u", &skip, &count);
+    if (skip != probe_tail_skip_ || count != probe_tail_count_)
+        NVN_LOG("HUD probe: hiding %u draws, %u back from the last (the last frame had %u draws)\n", count, skip, probe_total_);
+    probe_tail_skip_ = skip;
+    probe_tail_count_ = count;
+    load_hud_layout(values);
+    const auto it = values.find("hud_probe_hide");
+    if (it == values.end()) return;
+    const char* text = it->second.c_str();
+    while (*text) {
+        char* end = nullptr;
+        const unsigned long first = strtoul(text, &end, 10);
+        if (end == text) break;
+        unsigned long last = first;
+        if (*end == '-') {
+            text = end + 1;
+            last = strtoul(text, &end, 10);
+        }
+        probe_hide_.emplace_back(static_cast<uint32_t>(first), static_cast<uint32_t>(last));
+        text = end;
+        while (*text == ',' || *text == ' ') ++text;
     }
 }
 
@@ -7874,11 +8244,42 @@ static bool absurd_draw(uint32_t count, uint32_t instances) {
 }
 
 void Executor::draw(const cmd::Draw& in) {
+    move_hud_element(in);
+    draw_unmoved(in);
+    restore_hud_element();
+}
+
+// A draw whose shader is still translating in the background is skipped: in a pass drawn every frame it shows a frame
+// or two later and the game doesn't stop. A pass that isn't redrawn every frame (the glow and the other textures the
+// game draws once and then only reads) would keep that hole, so there the draw translates its shaders itself and goes
+// ahead: a pause of a few ms, the first time only. (After yun-wulian's fix, which waits in every pass.)
+bool Executor::pending_shaders_ready() {
+    auto recurring = [&](const Texture* t) {
+        if (!t) return true;
+        return t->rt_frame == frame_ ? t->rt_recurring : t->rt_frame && frame_ - t->rt_frame <= 2;
+    };
+    bool every_frame = st_.rt.count > 0 || st_.rt.depth;
+    for (int i = 0; i < st_.rt.count && i < 8; i++) every_frame &= recurring(st_.rt.colors[i]);
+    every_frame &= recurring(st_.rt.depth);
+    if (every_frame) return false;
+    for (const QueueState::PendingShader& p : st_.pending_shaders) {
+        LoadTimer timer(*this, kLdShader);
+        ensure_translated(*p.stage);  // (from the cache, if the background thread got there first)
+        if (!p.stage->module) return false;
+        st_.stages[static_cast<int>(p.stage->shader.stage)] = p.stage;
+        st_.stage_generation[static_cast<int>(p.stage->shader.stage)] = p.generation;
+    }
+    st_.pending_shaders.clear();
+    st_.pending_stages = 0;
+    return true;
+}
+
+void Executor::draw_unmoved(const cmd::Draw& in) {
     if (!st_.render_enabled) {
         if (frame_ == trace_frame_) prof_disabled_draws_++;
         return;
     }
-    if (st_.pending_stages) {  // a shader of this program is still translating in the background (translate_or_queue)
+    if (st_.pending_stages && !pending_shaders_ready()) {  // still translating in the background (translate_or_queue)
         g_drop_stats.draws_skipped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -8147,6 +8548,7 @@ void Executor::draw(const cmd::Draw& in) {
         crumb_stage(st_.stages[static_cast<int>(Stage::Vertex)]);
         crumb_stage(st_.stages[static_cast<int>(Stage::Fragment)]);
     }
+    probe_index_ = probe_draw_++;
     if (draws_ <= kLoggedDraws) log_draw(d);
     // DEPURACIÓN: los draws con argumentos de la GPU (balas, partículas) se trazan siempre, con sus shaders.
     const bool gpu_counted = gpu_args != VK_NULL_HANDLE;
@@ -8192,9 +8594,12 @@ void Executor::draw(const cmd::Draw& in) {
                 const float* f = reinterpret_cast<const float*>(u.address);
                 std::string vals;
                 char b[24];
-                for (size_t i = 0; i < std::min<size_t>(u.size / 4, 16); i++) snprintf(b, sizeof b, " %.3g", f[i]), vals += b;
-                NVN_LOG("F   %s ubo%d (%llu bytes):%s\n", nvnshader::stage_name(static_cast<Stage>(st)), k,
-                        static_cast<unsigned long long>(u.size), vals.c_str());
+                // (the HUD probe: a vertex shader's whole buffer for 2D draws, where the element's place on the screen is)
+                const bool flat = st == static_cast<int>(Stage::Vertex) && !st_.rt.depth;
+                const size_t shown = std::min<size_t>(u.size / 4, flat ? 64 : 16);
+                for (size_t i = 0; i < shown; i++) snprintf(b, sizeof b, " %.4g", f[i]), vals += b;
+                NVN_LOG("F   %s ubo%d %#llx (%llu bytes):%s\n", nvnshader::stage_name(static_cast<Stage>(st)), k,
+                        static_cast<unsigned long long>(u.address), static_cast<unsigned long long>(u.size), vals.c_str());
             }
         }
     }
@@ -8202,6 +8607,225 @@ void Executor::draw(const cmd::Draw& in) {
     if (!vs) {
         skip_draw(4);  // (no_vs)
         return;
+    }
+    // 0. Vertices (before the pass): the draw's vertex window and, for streams the GPU wrote only in part, the CPU's
+    // bytes joined with the GPU's. A join is a copy (barrier + copies) and can't go inside a pass, so it happens here,
+    // and only when needed: find_overlay wants ONE overlay covering the whole range, so when the GPU wrote only part
+    // of a stream (or the bound range is bigger than what it wrote) the draw read the game's stale memory and
+    // flickered. With no overlays (nearly always) this costs nothing.
+    const uint8_t* indices = d.index_type >= 0 ? reinterpret_cast<const uint8_t*>(d.index_address) : nullptr;
+    const uint32_t isize = indices ? index_size(d.index_type) : 0;
+    VkBuffer gpu_index = VK_NULL_HANDLE;  // índices que escribió la GPU
+    VkDeviceSize gpu_index_offset = 0;
+    if (indices)
+        if (const Overlay* o = find_overlay(d.index_address, VkDeviceSize{isize} * std::max(d.count, 1), &gpu_index_offset))
+            gpu_index = o->buffer;
+    if ((gpu_index || gpu_args) && (d.primitive == 7 || d.index_type == 0)) {
+        static int logged = 0;
+        if (logged++ < 8)
+            NVN_LOG("draw con datos de la GPU no soportado (primitiva %d, índices %d, args %d, índices en la GPU %d)\n",
+                    d.primitive, d.index_type, gpu_args != VK_NULL_HANDLE, gpu_index != VK_NULL_HANDLE);
+        skip_draw(10);  // (gpu_data)
+        return;
+    }
+    if (indices && !gpu_index) note_read(1, d.index_address, uint64_t{isize} * d.count);
+    // Multi-draw con los índices en la memoria del juego: de su ventana en espejo (revisada antes del pase).
+    VkBuffer mirror_index = VK_NULL_HANDLE;
+    VkDeviceSize mirror_index_offset = 0;
+    if (multi && indices && !gpu_index && d.index_type >= 1) {
+        uint64_t base = 0, size = 0;
+        VkDeviceSize off = 0;
+        if (index_window(d.index_address, &base, &size))
+            if (const Mirror* m = mirror(base, size, &off, false)) {
+                mirror_index = m->buffer;
+                mirror_index_offset = off + (d.index_address - base);
+            }
+    }
+    // Cuántos índices leer: los del draw; con el número en la GPU y los índices en la CPU (p. ej. quads de
+    // balas o partículas, que la GPU cuenta) no se sabe: un rango generoso, hasta el final del memory pool.
+    size_t index_bytes = size_t{isize} * d.count;
+    if (gpu_args && indices && !gpu_index && !mirror_index) {
+        size_t avail = 0;
+        uint64_t pool_start = 0, pool_size = 0;
+        if (pool_range(d.index_address, &pool_start, &pool_size)) avail = pool_start + pool_size - d.index_address;
+        // Multi-draw: todas las mallas suelen compartir un buffer de índices (hasta lo que cabe en el staging).
+        index_bytes = std::min<size_t>(avail, multi ? kStagingChunk : size_t{1} << 20) / isize * isize;
+        if (frame_ == trace_frame_)
+            NVN_LOG("F indirecto en la GPU con índices de la CPU: %zu bytes desde %#llx\n", index_bytes,
+                    static_cast<unsigned long long>(d.index_address));
+    }
+    const BufferCache::Entry* cached_indices =
+        indices && !gpu_index && d.primitive != 7 && index_bytes
+            ? buffer_cache_.get(d.index_address, index_bytes, d.index_type, submit_index_)
+            : nullptr;
+    VkBuffer host_index = VK_NULL_HANDLE;  // ese rango, si cambia demasiado para la caché: copia directa
+    VkDeviceSize host_index_offset = 0;
+    if (gpu_args && indices && !gpu_index && !cached_indices && index_bytes && !mirror_index) {
+        Staging::Alloc al = staging_->alloc(index_bytes, 16);
+        if (!al.data) return;
+        memcpy(al.data, indices, index_bytes);
+        host_index = al.buffer;
+        host_index_offset = al.offset;
+    }
+    if (gpu_args && indices && !gpu_index && !cached_indices && !host_index && !mirror_index) {
+        skip_draw(11);  // (indices)
+        return;
+    }
+    // Con índices escritos por la GPU no se sabe cuántos vértices se leen: los streams se copian enteros. Con
+    // argumentos de la GPU pero índices de la CPU, el máximo del rango de índices acota los vértices (copiar los
+    // streams enteros en cada draw de partículas agotaba la RAM en segundos).
+    const bool unknown_vertices = gpu_index != VK_NULL_HANDLE || (gpu_args && !indices) || multi;
+    // Ventana de vértices: los streams por vértice se copian (y se enlazan) desde first_vertex, vertex_count
+    // vértices. En un draw directo empieza en el primer vértice que usa y el draw se desplaza para compensar:
+    // las mallas de la fábrica comparten un buffer de 4 MB con índices absolutos (149724…) y cada draw copiaba
+    // desde el vértice 0 hasta su máximo, 4 MB por draw y sin compartirse (cada uno con su máximo).
+    const bool direct = !gpu_args && !gpu_index;
+    uint32_t first_vertex = 0, vertex_count = 1u << 24;
+    int32_t vertex_offset = d.base_vertex;  // vertexOffset de los draws indexados
+    if (!unknown_vertices && !indices) {
+        first_vertex = direct ? static_cast<uint32_t>(d.first) : 0;
+        vertex_count = static_cast<uint32_t>(d.first + d.count) - first_vertex;
+    } else if (!unknown_vertices) {
+        uint32_t lo, hi;
+        if (cached_indices)
+            lo = cached_indices->min_index, hi = cached_indices->max_index;
+        else
+            BufferCache::index_range(indices, index_bytes, d.index_type, &lo, &hi);
+        if (lo > hi) lo = hi = 0;  // sin índices válidos
+        if (direct && d.base_vertex >= 0) {
+            first_vertex = lo + static_cast<uint32_t>(d.base_vertex);
+            vertex_count = hi - lo + 1;
+            vertex_offset = -static_cast<int32_t>(lo);
+        } else {
+            vertex_count = hi + 1 + static_cast<uint32_t>(std::max(d.base_vertex, 0));
+        }
+    }
+    // The largest attribute offset of each stream: all its attributes share one cache entry (with one per
+    // attribute, a stream with 5 attributes was copied 5 times).
+    uint32_t stream_offset[kMaxVertexBuffers] = {};
+    for (uint32_t k = 0; k < 16 && k < st_.attribs.size(); k++)
+        if ((vs->shader.input_generics & (1ull << k)) && st_.attribs[k].stream < kMaxVertexBuffers)
+            stream_offset[st_.attribs[k].stream] = std::max<uint32_t>(stream_offset[st_.attribs[k].stream], st_.attribs[k].offset);
+    VkBuffer gathered_buf[kMaxVertexBuffers] = {};  // streams resolved here: buffer and window offset
+    VkDeviceSize gathered_off[kMaxVertexBuffers] = {};
+    if (gather_vertex_streams_ && !overlays_.empty()) {
+        if (gather_frame_ != frame_) gather_frame_ = frame_, gather_frame_count_ = 0, gather_frame_bytes_ = 0;
+        // A stream the GPU wrote only in part is resolved cheapest first:
+        //  1. an overlay covers what the draw reads: bind it as is (no copy, the pass stays open);
+        //  2. merge it ONCE (merge_overlays, like SSBO reads): the merge stays as an overlay and later draws hit case 1
+        //     until the CPU or GPU rewrites it. Ends the pass once, not on every draw;
+        //  3. if it can't be merged (over kMergeReadMax, nothing to merge), copy it for this draw, within the caps.
+        // Merges go before copies: a merge drops the overlays inside it, and the copies hold pointers to them.
+        struct Pending {
+            uint32_t stream;
+            uint64_t at;
+            VkDeviceSize window;
+        };
+        Pending pending[kMaxVertexBuffers];
+        uint32_t npending = 0, tried = 0;
+        for (uint32_t k = 0; k < 16; k++) {
+            if (!(vs->shader.input_generics & (1ull << k))) continue;
+            const VertexAttribState a = k < st_.attribs.size() ? st_.attribs[k] : VertexAttribState{};
+            if (a.stream >= kMaxVertexBuffers || (tried >> a.stream & 1)) continue;
+            tried |= 1u << a.stream;
+            const BufferRange range = st_.vertex_buffers[a.stream];
+            if (!range.address) continue;
+            const VertexStreamState sv = a.stream < st_.streams.size() ? st_.streams[a.stream] : VertexStreamState{};
+            const VkDeviceSize skip = sv.divisor ? 0 : VkDeviceSize{sv.stride} * first_vertex;
+            if (skip >= range.size || range.size <= stream_offset[a.stream]) continue;
+            VkDeviceSize off = 0;
+            if (find_overlay(range.address, range.size, &off)) continue;  // one covers it all: step 5 binds it as is
+            const uint32_t elements = sv.divisor ? static_cast<uint32_t>(d.base_instance + d.instances) : vertex_count;
+            const VkDeviceSize need = sv.stride ? VkDeviceSize{sv.stride} * elements : 64;
+            const VkDeviceSize window = std::min<VkDeviceSize>(range.size - skip, stream_offset[a.stream] + need);
+            const uint64_t at = range.address + skip;
+            if (!window || !overlay_maybe_in(at, window)) continue;
+            if (const Overlay* o = find_overlay(at, window, &off)) {  // 1. covers what the draw reads, if not the whole range
+                gathered_buf[a.stream] = o->buffer;
+                gathered_off[a.stream] = off;
+                continue;
+            }
+            if (gather_frame_count_ >= kGatherMaxPerFrame) {  // every merge or copy ends the pass: past the cap, the old way
+                prof_gather_capped_++;
+                continue;
+            }
+            if (const Overlay* m = merge_overlays(at, window, &off, true)) {  // 2. once, and it stays as an overlay
+                gathered_buf[a.stream] = m->buffer;
+                gathered_off[a.stream] = off;
+                gather_frame_count_++;
+                continue;
+            }
+            pending[npending++] = {a.stream, at, window};
+        }
+        std::vector<GatherJob> jobs;  // 3. nothing allocated unless a stream gets here
+        for (uint32_t i = 0; i < npending; i++) {
+            GatherJob job;
+            job.stream = pending[i].stream;
+            job.address = pending[i].at;
+            job.size = pending[i].window;
+            if (!gather_collect(job.address, job.size, &job.parts)) continue;  // no overlay touches the window
+            if (job.size > kGatherWindowMax) {  // demasiado para copiarlo en cada draw: como antes
+                prof_gather_capped_++;
+                continue;
+            }
+            // Copied for an earlier draw of this command buffer and unchanged since: that copy, without a new one
+            if (auto it = gather_snapshots_.find({job.address, job.size}); it != gather_snapshots_.end()) {
+                if (gather_snapshot_current(it->second, job)) {
+                    gathered_buf[job.stream] = it->second.al.buffer;
+                    gathered_off[job.stream] = it->second.al.offset;
+                    prof_gather_reused_++;
+                    continue;
+                }
+                job.pages = std::move(it->second.pages);  // (the keys as collect left them: the copy below starts from there)
+                job.keep = true;
+                gather_snapshots_.erase(it);
+            } else if (nnsdk::watch::watchable(job.address, job.size)) {
+                std::lock_guard lock(wb_mutex_);
+                nnsdk::watch::collect(job.address, job.size, job.pages, nullptr);  // (the pages closed before the copy)
+                job.keep = true;
+            }
+            jobs.push_back(std::move(job));
+        }
+        if (!jobs.empty()) {
+            uint64_t bytes = 0;
+            for (const GatherJob& job : jobs) bytes += job.size;
+            if (gather_frame_count_ >= kGatherMaxPerFrame || gather_frame_bytes_ + bytes > kGatherMaxBytesPerFrame) {
+                prof_gather_capped_ += jobs.size();  // past the frame cap: from the game's memory, the pass stays open
+            } else {
+                bool staged = true;
+                for (GatherJob& job : jobs) {
+                    const VkDeviceSize size = std::max<VkDeviceSize>(job.size, 64);  // like step 5: never under 64
+                    job.al = staging_->alloc(size, 16);
+                    if (!job.al.data) {
+                        staged = false;
+                        break;
+                    }
+                    memcpy(job.al.data, reinterpret_cast<const void*>(job.address), job.size);  // the CPU's bytes
+                    if (size > job.size) memset(static_cast<uint8_t*>(job.al.data) + job.size, 0, size - job.size);
+                }
+                if (staged) {  // one pair of barriers for all the draw's streams
+                    split_why_ = "copia de streams de vértices (paso 0)";
+                    barrier();
+                    for (const GatherJob& job : jobs) gather_emit(job);  // and the GPU's parts on top
+                    barrier();
+                    for (GatherJob& job : jobs) {
+                        gathered_buf[job.stream] = job.al.buffer;
+                        gathered_off[job.stream] = job.al.offset;
+                        if (!job.keep) continue;
+                        GatherSnapshot& snap = gather_snapshots_[{job.address, job.size}];
+                        snap.al = job.al;
+                        snap.pages = std::move(job.pages);
+                        snap.parts.clear();
+                        for (auto [o, start] : job.parts) snap.parts.push_back({start, o->revision});
+                    }
+                    gather_frame_count_++;
+                    gather_frame_bytes_ += bytes;
+                    prof_gather_++;
+                    prof_gather_streams_ += jobs.size();
+                    prof_gather_bytes_ += bytes;
+                }
+            }
+        }
     }
     auto prof_t = prof_now();  // perfil por secciones (solo en los frames medidos)
     // 1. Texturas: crear y subir lo que falte (las subidas van fuera del render pass).
@@ -8230,6 +8854,7 @@ void Executor::draw(const cmd::Draw& in) {
                 resolve_image(b.s, *st_.stages[s], r, b.tex, b.view);
             else
                 resolve_texture(b.s, r, b.tex, b.view, b.smp);
+            if (b.tex) check_integer(*st_.stages[s], r, *b.tex, b.view);
             if (b.tex && !pending_clears_.empty()) flush_clears(b.tex);  // su borrado diferido, antes de leerla
             if (b.tex) apply_texel_writes(*b.tex);
             // Muestrear un adjunto del pase abierto: con una barrera aplazada o con el pase que sigue tras volver a
@@ -8262,6 +8887,17 @@ void Executor::draw(const cmd::Draw& in) {
     }
     prof_mark(0, prof_t);
     auto prof_s = prof_t;  // los tramos de "pipeline" (prof_split)
+    for (auto& [tex, id] : volume_dumps_) {
+        split_why_ = "volcado (depuración)";
+        end_render_pass();
+        st_.rt_dirty = true;
+        const VkExtent2D at = target_extent();
+        NVN_LOG("F volume %u, sampled by draw #%llu in a %ux%u pass:\n", id, static_cast<unsigned long long>(traced_draws_),
+                at.width, at.height);
+        dump_volume(*tex, "f" + std::to_string(frame_) + "_vol" + std::to_string(id) + "_" + std::to_string(volume_seq_++));
+        begin();
+    }
+    volume_dumps_.clear();
     for (auto& [tex, id] : tex_dumps_)  // DEPURACIÓN (NIER_VOLCAR_TEX), ya subidas
         if (tex) {
             split_why_ = "volcado (depuración)";
@@ -8379,6 +9015,19 @@ void Executor::draw(const cmd::Draw& in) {
     VkPipeline p = pipeline(d, rp_, l, rp_color_count_, rp_samples_);
     st_.color.blend_enable = saved_blend;
     st_.depth_stencil = saved_depth;
+    for (const auto& range : probe_hide_) {
+        if (probe_index_ >= range.first && probe_index_ <= range.second) {  // (the HUD probe: not drawn)
+            probe_hidden_++;
+            return;
+        }
+    }
+    if (probe_tail_count_ && probe_total_ > probe_index_) {
+        const uint32_t from_end = probe_total_ - 1 - probe_index_;  // 0 is the last draw of the last frame
+        if (from_end >= probe_tail_skip_ && from_end < probe_tail_skip_ + probe_tail_count_) {
+            probe_hidden_++;
+            return;
+        }
+    }
     if (!p) {
         skip_draw(7);  // (pipeline)
         return;
@@ -8784,97 +9433,9 @@ void Executor::draw(const cmd::Draw& in) {
     prof_mark(3, prof_t);
     auto prof_v = prof_t;  // los tramos de "vértices" (prof_split)
     // 5. Vértices: cada atributo usado, desde la caché si su stream no cambia; si no, copiado al staging.
-    const uint8_t* indices = d.index_type >= 0 ? reinterpret_cast<const uint8_t*>(d.index_address) : nullptr;
-    const uint32_t isize = indices ? index_size(d.index_type) : 0;
-    VkBuffer gpu_index = VK_NULL_HANDLE;  // índices que escribió la GPU
-    VkDeviceSize gpu_index_offset = 0;
-    if (indices)
-        if (const Overlay* o = find_overlay(d.index_address, VkDeviceSize{isize} * std::max(d.count, 1), &gpu_index_offset))
-            gpu_index = o->buffer;
-    if ((gpu_index || gpu_args) && (d.primitive == 7 || d.index_type == 0)) {
-        static int logged = 0;
-        if (logged++ < 8)
-            NVN_LOG("draw con datos de la GPU no soportado (primitiva %d, índices %d, args %d, índices en la GPU %d)\n",
-                    d.primitive, d.index_type, gpu_args != VK_NULL_HANDLE, gpu_index != VK_NULL_HANDLE);
-        skip_draw(10);  // (gpu_data)
-        return;
-    }
-    if (indices && !gpu_index) note_read(1, d.index_address, uint64_t{isize} * d.count);
-    // Multi-draw con los índices en la memoria del juego: de su ventana en espejo (revisada antes del pase).
-    VkBuffer mirror_index = VK_NULL_HANDLE;
-    VkDeviceSize mirror_index_offset = 0;
-    if (multi && indices && !gpu_index && d.index_type >= 1) {
-        uint64_t base = 0, size = 0;
-        VkDeviceSize off = 0;
-        if (index_window(d.index_address, &base, &size))
-            if (const Mirror* m = mirror(base, size, &off, false)) {
-                mirror_index = m->buffer;
-                mirror_index_offset = off + (d.index_address - base);
-            }
-    }
-    // Cuántos índices leer: los del draw; con el número en la GPU y los índices en la CPU (p. ej. quads de
-    // balas o partículas, que la GPU cuenta) no se sabe: un rango generoso, hasta el final del memory pool.
-    size_t index_bytes = size_t{isize} * d.count;
-    if (gpu_args && indices && !gpu_index && !mirror_index) {
-        size_t avail = 0;
-        uint64_t pool_start = 0, pool_size = 0;
-        if (pool_range(d.index_address, &pool_start, &pool_size)) avail = pool_start + pool_size - d.index_address;
-        // Multi-draw: todas las mallas suelen compartir un buffer de índices (hasta lo que cabe en el staging).
-        index_bytes = std::min<size_t>(avail, multi ? kStagingChunk : size_t{1} << 20) / isize * isize;
-        if (frame_ == trace_frame_)
-            NVN_LOG("F indirecto en la GPU con índices de la CPU: %zu bytes desde %#llx\n", index_bytes,
-                    static_cast<unsigned long long>(d.index_address));
-    }
-    const BufferCache::Entry* cached_indices =
-        indices && !gpu_index && d.primitive != 7 && index_bytes
-            ? buffer_cache_.get(d.index_address, index_bytes, d.index_type, submit_index_)
-            : nullptr;
-    VkBuffer host_index = VK_NULL_HANDLE;  // ese rango, si cambia demasiado para la caché: copia directa
-    VkDeviceSize host_index_offset = 0;
-    if (gpu_args && indices && !gpu_index && !cached_indices && index_bytes && !mirror_index) {
-        Staging::Alloc al = staging_->alloc(index_bytes, 16);
-        if (!al.data) return;
-        memcpy(al.data, indices, index_bytes);
-        host_index = al.buffer;
-        host_index_offset = al.offset;
-    }
-    if (gpu_args && indices && !gpu_index && !cached_indices && !host_index && !mirror_index) {
-        skip_draw(11);  // (indices)
-        return;
-    }
-    // Con índices escritos por la GPU no se sabe cuántos vértices se leen: los streams se copian enteros. Con
-    // argumentos de la GPU pero índices de la CPU, el máximo del rango de índices acota los vértices (copiar los
-    // streams enteros en cada draw de partículas agotaba la RAM en segundos).
-    const bool unknown_vertices = gpu_index != VK_NULL_HANDLE || (gpu_args && !indices) || multi;
-    // Ventana de vértices: los streams por vértice se copian (y se enlazan) desde first_vertex, vertex_count
-    // vértices. En un draw directo empieza en el primer vértice que usa y el draw se desplaza para compensar:
-    // las mallas de la fábrica comparten un buffer de 4 MB con índices absolutos (149724…) y cada draw copiaba
-    // desde el vértice 0 hasta su máximo, 4 MB por draw y sin compartirse (cada uno con su máximo).
-    const bool direct = !gpu_args && !gpu_index;
-    uint32_t first_vertex = 0, vertex_count = 1u << 24;
-    int32_t vertex_offset = d.base_vertex;  // vertexOffset de los draws indexados
-    if (!unknown_vertices && !indices) {
-        first_vertex = direct ? static_cast<uint32_t>(d.first) : 0;
-        vertex_count = static_cast<uint32_t>(d.first + d.count) - first_vertex;
-    } else if (!unknown_vertices) {
-        uint32_t lo, hi;
-        if (cached_indices)
-            lo = cached_indices->min_index, hi = cached_indices->max_index;
-        else
-            BufferCache::index_range(indices, index_bytes, d.index_type, &lo, &hi);
-        if (lo > hi) lo = hi = 0;  // sin índices válidos
-        if (direct && d.base_vertex >= 0) {
-            first_vertex = lo + static_cast<uint32_t>(d.base_vertex);
-            vertex_count = hi - lo + 1;
-            vertex_offset = -static_cast<int32_t>(lo);
-        } else {
-            vertex_count = hi + 1 + static_cast<uint32_t>(std::max(d.base_vertex, 0));
-        }
-    }
     prof_split(4, prof_v);
-    // Mayor desplazamiento de atributo de cada stream: todos sus atributos comparten una entrada de la caché
-    // (con el desplazamiento de cada uno, un stream de 5 atributos se copiaba 5 veces).
-    uint32_t stream_offset[kMaxVertexBuffers] = {};
+    // The largest attribute offset of each stream: all its attributes share one cache entry (with one per
+    // attribute, a stream with 5 attributes was copied 5 times).
     // De dónde sale cada stream (overlay, caché o copia): se resuelve con su primer atributo y los demás solo le
     // suman su desplazamiento. Los binds se juntan en una llamada, solo con lo que cambia respecto a cmd_.
     std::pair<VkBuffer, VkDeviceSize> stream_src[kMaxVertexBuffers] = {};
@@ -8887,9 +9448,6 @@ void Executor::draw(const cmd::Draw& in) {
         bind_off[k] = offset;
         bind_used |= 1u << k;
     };
-    for (uint32_t k = 0; k < 16 && k < st_.attribs.size(); k++)
-        if ((vs->shader.input_generics & (1ull << k)) && st_.attribs[k].stream < kMaxVertexBuffers)
-            stream_offset[st_.attribs[k].stream] = std::max<uint32_t>(stream_offset[st_.attribs[k].stream], st_.attribs[k].offset);
     for (uint32_t k = 0; k < 16; k++) {
         if (!(vs->shader.input_generics & (1ull << k))) continue;
         VertexAttribState a = k < st_.attribs.size() ? st_.attribs[k] : VertexAttribState{};
@@ -8908,6 +9466,11 @@ void Executor::draw(const cmd::Draw& in) {
             if (a.stream < kMaxVertexBuffers) stream_src[a.stream] = {buffer, base};
             bind(k, buffer, base + a.offset);
         };
+        if (a.stream < kMaxVertexBuffers && gathered_buf[a.stream]) {  // the CPU's and GPU's bytes joined (step 0)
+            remember(gathered_buf[a.stream], gathered_off[a.stream]);  // (before the mirror, which would have the stale bytes)
+            gpu_vertices = true;
+            continue;
+        }
         if (in_range) {
             VkDeviceSize ov_offset = 0;  // vértices escritos por la GPU (p. ej. instancias de un compute)
             if (const Overlay* o = find_overlay(range.address, range.size, &ov_offset)) {
@@ -9227,22 +9790,22 @@ const Executor::Overlay* Executor::find_overlay(uint64_t address, uint64_t size,
     return &o;
 }
 
-bool Executor::copy_from_overlay(uint64_t src, uint64_t dst, uint64_t size) {
+Executor::BufferCopySource Executor::copy_from_overlay(uint64_t src, uint64_t dst, uint64_t size,
+                                                      std::vector<uint8_t>& snapshot) {
     VkDeviceSize src_offset = 0;
-    const Overlay* so = find_overlay(src, size, &src_offset);
-    // Origen escrito solo en parte por la GPU (o repartido en varios overlays): unido, se copia lo suyo y no la memoria
-    // del juego (la unión cierra el pase abierto, como la copia de abajo).
-    if (!so) {
-        if (vigilar_nan_) {  // DEPURACIÓN: quién crea la unión
-            char b[96];
-            snprintf(b, sizeof b, "CopyBuffer en la GPU: unión del origen %#llx, frame %llu", static_cast<unsigned long long>(src),
-                     static_cast<unsigned long long>(frame_));
-            writer_ = b;
-        }
-        so = merge_overlays(src, size, &src_offset, true);
+    VkBuffer src_buffer = VK_NULL_HANDLE;
+    const uint8_t* host = nullptr;
+    const bool overlap = (src < dst ? dst - src : src - dst) < size;
+    const Overlay* so = overlap ? nullptr : find_overlay(src, size, &src_offset);
+    if (so) {
+        src_buffer = so->buffer;
+        host = so->data + (src_offset - so->offset);
+    } else {
+        // Intersecting overlays can extend beyond either end of the source. Snapshot the
+        // exact bytes before allocating the destination, including GPU writes in this submit.
+        if (!gather_mixed(src, size, &src_buffer, &src_offset, &host)) return BufferCopySource::Error;
+        if (!src_buffer) return BufferCopySource::Guest;
     }
-    if (!so) return false;
-    const VkBuffer src_buffer = so->buffer;
     VkDeviceSize dst_offset = 0;
     if (vigilar_nan_) {  // DEPURACIÓN
         char b[96];
@@ -9251,7 +9814,23 @@ bool Executor::copy_from_overlay(uint64_t src, uint64_t dst, uint64_t size) {
         writer_ = b;
     }
     const Overlay* d = make_overlay(dst, size, &dst_offset);  // puede invalidar `so`: ya no se usa
-    if (!d) return false;
+    if (!d) {
+        // A large destination may not fit in the overlay arena. The CPU copy must still
+        // read the resolved source, whose allocation lives until this submission completes.
+        full_barrier();
+        VkMemoryBarrier visibility{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        visibility.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        visibility.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                             1, &visibility, 0, nullptr, 0, nullptr);
+        // Rare (the source is GPU-written and the destination doesn't fit the overlay arena): the one place this waits.
+        splitting_ = true;
+        finish(true);
+        splitting_ = false;
+        snapshot.assign(host, host + size);
+        begin();
+        return BufferCopySource::Snapshot;
+    }
     note_gpu_write_vs_mirrors(dst, size, "CopyBuffer");
     if (vigilar_nan_) {  // DEPURACIÓN: el destino lo escribe la GPU (written/writers no se marcan aquí)
         auto it = overlays_.upper_bound(dst);
@@ -9271,9 +9850,10 @@ bool Executor::copy_from_overlay(uint64_t src, uint64_t dst, uint64_t size) {
     barrier();
     // Lo de dst ya no está en la memoria del juego: para uniones y compactaciones es de la GPU (sin `written`: la
     // devolución sigue como antes).
-    if (auto it = overlays_.upper_bound(dst);
-        keep_gpu_overlays_ && it != overlays_.begin() && dst < std::prev(it)->first + std::prev(it)->second.size)
-        std::prev(it)->second.writers |= kWrittenByCopy;
+    if (auto it = overlays_.upper_bound(dst); it != overlays_.begin() && dst < std::prev(it)->first + std::prev(it)->second.size) {
+        std::prev(it)->second.revision = ++overlay_revision_;
+        if (keep_gpu_overlays_) std::prev(it)->second.writers |= kWrittenByCopy;
+    }
     // A copy for the CPU to read (readback_copies_): returned to the game's memory once this submit finishes.
     if (readback_copies_ && !write_back_on_)
         if (auto it = overlays_.upper_bound(dst); it != overlays_.begin()) {
@@ -9293,7 +9873,7 @@ bool Executor::copy_from_overlay(uint64_t src, uint64_t dst, uint64_t size) {
                 any_cpu_reads_ = true;
             }
         }
-    return true;
+    return BufferCopySource::Copied;
 }
 
 void Executor::note_gpu_write_vs_mirrors(uint64_t address, uint64_t size, const char* what) {
@@ -9651,10 +10231,9 @@ void Executor::reap_mirrors() {
         }
 }
 
-bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer, VkDeviceSize* offset, const uint8_t** host) {
+bool Executor::gather_collect(uint64_t address, uint64_t size, GatherParts* parts) {
     auto it = overlays_.upper_bound(address);
     if (it != overlays_.begin()) --it;
-    std::vector<std::pair<const Overlay*, uint64_t>> parts;  // overlay e inicio de su rango
     while (it != overlays_.end() && it->first < address + size) {
         Overlay& o = it->second;
         if (it->first + o.size <= address) {
@@ -9671,25 +10250,68 @@ bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer
                 continue;
             }
         }
-        parts.push_back({&o, it->first});
+        parts->push_back({&o, it->first});
         ++it;
     }
-    if (parts.empty()) return false;
-    Staging::Alloc al = staging_->alloc(size, 16);
-    if (!al.data) return false;
-    memcpy(al.data, reinterpret_cast<const void*>(address), size);  // lo de la CPU, y encima lo de la GPU
+    return !parts->empty();
+}
+
+// Still what the draw would copy: the same GPU parts, none written since, and none of the game's pages written either
+bool Executor::gather_snapshot_current(GatherSnapshot& snap, const GatherJob& job) {
+    if (snap.parts.size() != job.parts.size()) return false;
+    for (size_t i = 0; i < job.parts.size(); i++)
+        if (snap.parts[i].first != job.parts[i].second || snap.parts[i].second != job.parts[i].first->revision) return false;
+    std::vector<std::pair<size_t, size_t>> changed;
+    std::lock_guard lock(wb_mutex_);
+    nnsdk::watch::collect(job.address, job.size, snap.pages, &changed);
+    return changed.empty();
+}
+
+void Executor::gather_emit(const GatherJob& job) {
+    for (auto [o, start] : job.parts) {
+        const uint64_t from = std::max(job.address, start), to = std::min(job.address + job.size, start + o->size);
+        VkBufferCopy region{o->offset + (from - start), job.al.offset + (from - job.address), to - from};
+        note_gpu_work();
+        vkCmdCopyBuffer(cmd_, o->buffer, job.al.buffer, 1, &region);
+    }
+}
+
+bool Executor::gather_overlays(uint64_t address, uint64_t size, VkBuffer* buffer, VkDeviceSize* offset, const uint8_t** host) {
+    GatherJob job;
+    job.address = address;
+    job.size = size;
+    if (!gather_collect(address, size, &job.parts)) return false;
+    job.al = staging_->alloc(size, 16);
+    if (!job.al.data) return false;
+    memcpy(job.al.data, reinterpret_cast<const void*>(address), size);  // the CPU's bytes, then the GPU's on top
     split_why_ = "unión de overlays (argumentos indirectos)";
     barrier();
-    for (auto [o, start] : parts) {
-        const uint64_t from = std::max(address, start), to = std::min(address + size, start + o->size);
-        VkBufferCopy region{o->offset + (from - start), al.offset + (from - address), to - from};
-        note_gpu_work();
-        vkCmdCopyBuffer(cmd_, o->buffer, al.buffer, 1, &region);
-    }
+    gather_emit(job);
     barrier();
-    *buffer = al.buffer;
-    *offset = al.offset;
-    if (host) *host = al.data;
+    *buffer = job.al.buffer;
+    *offset = job.al.offset;
+    if (host) *host = job.al.data;
+    return true;
+}
+
+bool Executor::gather_mixed(uint64_t address, uint64_t size, VkBuffer* buffer, VkDeviceSize* offset, const uint8_t** host) {
+    *buffer = VK_NULL_HANDLE;
+    if (!size || overlays_.empty()) return true;
+    if (size <= 65536 && !overlay_maybe_in(address, size)) return true;
+    GatherJob job;
+    job.address = address;
+    job.size = size;
+    if (!gather_collect(address, size, &job.parts)) return true;
+    job.al = staging_->alloc(size, 16);
+    if (!job.al.data) return false;
+    memcpy(job.al.data, reinterpret_cast<const void*>(address), size);
+    split_why_ = "unión de overlays (buffer mixto)";
+    barrier();
+    gather_emit(job);
+    barrier();
+    *buffer = job.al.buffer;
+    *offset = job.al.offset;
+    if (host) *host = job.al.data;
     return true;
 }
 
@@ -9842,6 +10464,7 @@ const Executor::Overlay* Executor::merge_overlays(uint64_t address, uint64_t siz
         std::unique_lock wb_lock(wb_mutex_);
         memcpy(pa.data + pskew, reinterpret_cast<const void*>(pc.start), pc.size);
         Overlay& po = overlays_[pc.start];
+        po.revision = ++overlay_revision_;
         po.buffer = pa.buffer;
         po.offset = pa.offset + pskew;
         po.data = pa.data + pskew;
@@ -9870,6 +10493,7 @@ const Executor::Overlay* Executor::merge_overlays(uint64_t address, uint64_t siz
         memcpy(a.data + skew, reinterpret_cast<const void*>(address), size);
         if (size <= kWriteBackMax && write_back_on_) wb_reference(address, size);  // lo de la CPU al crearlo
         Overlay& o = overlays_[address];
+        o.revision = ++overlay_revision_;
         o.buffer = a.buffer;
         o.offset = a.offset + skew;
         o.data = a.data + skew;
@@ -9965,6 +10589,7 @@ const Executor::Overlay* Executor::make_overlay(uint64_t address, uint64_t size,
     // devolución apagada no se devuelven hasta que se rehagan.
     if (size <= kWriteBackMax && write_back_on_) wb_reference(address, size);  // lo de la CPU al crearlo
     Overlay& o = overlays_[address];
+    o.revision = ++overlay_revision_;
     o.buffer = a.buffer;
     o.offset = a.offset + skew;
     o.data = a.data + skew;
@@ -10057,10 +10682,11 @@ static bool compute_binding_crosses(const StageBindings& bindings, const Program
 
 // Ver la declaración. Mismos rangos y tamaños que los descriptores del dispatch (los SSBO de la tabla de c0; los UBE son
 // uniform buffers aunque se lean como storage: no se unen).
-void Executor::prepare_dispatch_overlays() {
-    if (!keep_gpu_overlays_ || overlays_.empty()) return;
+uint32_t Executor::prepare_dispatch_overlays() {
+    if (!keep_gpu_overlays_ || overlays_.empty()) return 0;
     const StageBindings& sb = st_.bindings[static_cast<int>(Stage::Compute)];
     VkDeviceSize off = 0;
+    uint32_t snapshot_reads = 0;
     for (const Resource& r : st_.compute->shader.resources) {
         if (r.kind != Resource::StorageBuffer || r.cbuf_index != kComputeDriverBank || r.cbuf_offset < kComputeStorageBase)
             continue;
@@ -10077,10 +10703,27 @@ void Executor::prepare_dispatch_overlays() {
                 !compute_binding_crosses(sb, *st_.compute, {range.address, size}))
                 o = merge_overlays(range.address, size, &off, false);
             if (o || make_overlay(range.address, size, &off)) note_overlay_written(range.address, kWrittenByCompute);
-        } else if (!find_overlay(range.address, size, &off)) {
-            merge_overlays(range.address, size, &off, true);
+        } else if (!find_overlay(range.address, std::min<uint64_t>(range.size, vk()->props.limits.maxStorageBufferRange), &off)) {
+            const auto part = first_overlay_touching(range.address);
+            if (part == overlays_.end() || part->first >= range.address + range.size) continue;
+            // Aliases used by this dispatch must share a live backing. Other read-only
+            // windows (including the face normal remap) only need the bytes at this point.
+            const auto& resources = st_.compute->shader.resources;
+            const bool aliases_writer = std::any_of(resources.begin(), resources.end(), [&](const Resource& w) {
+                if (w.kind != Resource::StorageBuffer || !w.is_written || w.cbuf_index != kComputeDriverBank ||
+                    w.cbuf_offset < kComputeStorageBase) return false;
+                const uint32_t slot = (w.cbuf_offset - kComputeStorageBase) / 16;
+                if (slot >= kMaxStorage) return false;
+                const auto& other = sb.storage[slot];
+                return other.address && other.size && (range.address >= other.address ?
+                    range.address - other.address < other.size : other.address - range.address < range.size);
+            });
+            const uint64_t window = std::min<uint64_t>(range.size, vk()->props.limits.maxStorageBufferRange);
+            if (aliases_writer || mixed_snapshot_off_ || window > kMixedSnapshotMax) merge_overlays(range.address, size, &off, true);
+            else snapshot_reads |= 1u << index;
         }
     }
+    return snapshot_reads;
 }
 
 // Ver la declaración. Antes de que la CPU escriba: los overlays que toca, con lo de la GPU y al día.
@@ -10184,7 +10827,7 @@ void Executor::read_after_dispatch(const ProgramStage& cs, uint32_t x, uint32_t 
                  static_cast<unsigned long long>(r.size), r.from);
         in += b;
         const uint64_t words = std::min<uint64_t>(r.size / 4, r.words);
-        const uint8_t* p = !r.address ? nullptr
+        const uint8_t* p = r.snapshot ? r.snapshot : !r.address ? nullptr
                            : strcmp(r.from, "overlay") == 0 ? gpu(r.address, words * 4)
                                                             : reinterpret_cast<const uint8_t*>(r.address);
         for (uint64_t i = 0; p && i < words; i++) {
@@ -10448,6 +11091,7 @@ std::map<uint64_t, Executor::Overlay>::iterator Executor::overlay_containing(uin
 
 void Executor::patch_overlay(std::map<uint64_t, Overlay>::iterator it, uint64_t address, uint64_t size) {
     Overlay& o = it->second;
+    o.revision = ++overlay_revision_;
     const uint64_t start = it->first;
     split_why_ = "parche de overlay (escritura de la CPU)";
     end_render_pass();  // las copias no van dentro de un pase
@@ -10596,7 +11240,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
     // Las uniones de overlays, antes de los descriptores (ver prepare_dispatch_overlays). Tras descartar los dispatch que
     // no se ejecutan (sin overlays para ellos) y con writer_ ya puesto (watch_nan). Los argumentos indirectos ya se
     // miraron: si una unión se traga su overlay, su hueco sigue intacto hasta que acabe este envío, y se leen antes.
-    prepare_dispatch_overlays();
+    const uint32_t snapshot_reads = prepare_dispatch_overlays();
     auto skipped = [&](const char* why) {  // DEPURACIÓN
         static int logged = 0;
         if (vigilar_nan_ && logged++ < 64) NVN_LOG("[vigía] dispatch descartado (%s): %s\n", why, writer_.c_str());
@@ -10648,6 +11292,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             resolve_image(Stage::Compute, *cs, r, b.tex, b.view);
         else
             resolve_texture(Stage::Compute, r, b.tex, b.view, b.smp);
+        if (b.tex) check_integer(*cs, r, *b.tex, b.view);
         if (b.tex) flush_clears(b.tex);  // su borrado diferido, antes de leerla o escribirla
         if (b.tex) apply_texel_writes(*b.tex);
         if (b.tex && ensure_image(*b.tex, cmd_) && !b.tex->gpu_written && b.tex->storage && cpu_texture_changed(*b.tex))
@@ -10713,11 +11358,16 @@ void Executor::dispatch(const cmd::Dispatch& v) {
     const VkDeviceSize ubo_align = std::max<VkDeviceSize>(limits.minUniformBufferOffsetAlignment, 16);
     const VkDeviceSize ssbo_align = std::max<VkDeviceSize>(limits.minStorageBufferOffsetAlignment, 16);
     std::vector<std::pair<uint64_t, uint64_t>> read_ranges;  // DEPURACIÓN (read_after_dispatch): overlays a leer
+    VkDescriptorBufferInfo face_remap{};
+    const bool trace_face_remap = full_trace_ && frame_ == trace_frame_ && cs->print == 0x525985a9ccdd7b21ULL;
+    const std::string remap_file = trace_face_remap ? "/storage/emulated/0/NieR-volcados/normal-remap-f" +
+        std::to_string(frame_) + "-cs" + std::to_string(dispatches_) : std::string{};
     std::vector<ReadInput> read_inputs;
     for (const Resource& r : cs->shader.resources) {
         if (r.kind != Resource::UniformBuffer && r.kind != Resource::StorageBuffer) continue;
         BufferRange range{};
         const void* src = nullptr;
+        bool snapshot_read = false;
         if (r.kind == Resource::UniformBuffer) {
             if (r.cbuf_index == kComputeDriverBank || (r.cbuf_index == kTextureHandleBank && compute_c2)) {
                 src = driver;
@@ -10739,7 +11389,10 @@ void Executor::dispatch(const cmd::Dispatch& v) {
                         static_cast<unsigned long long>(range.size));
         } else if (r.cbuf_index == kComputeDriverBank && r.cbuf_offset >= kComputeStorageBase) {
             int index = static_cast<int>((r.cbuf_offset - kComputeStorageBase) / 16);
-            if (index < kMaxStorage) range = sb.storage[index];
+            if (index < kMaxStorage) {
+                range = sb.storage[index];
+                snapshot_read = !r.is_written && (snapshot_reads & (1u << index));
+            }
             if (range.address && !r.is_written) note_read(5, range.address, range.size);
         }
         if (!src && range.address) src = reinterpret_cast<const void*>(range.address);
@@ -10750,8 +11403,9 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         const Overlay* ov = nullptr;
         if (src == reinterpret_cast<const void*>(range.address) && range.address && range.size) {
             // Sin uniones aquí (las hizo prepare_dispatch_overlays): una tiraría un overlay cuyo descriptor ya está en buffers.
+            const uint64_t read_size = snapshot_read ? std::min<uint64_t>(range.size, limits.maxStorageBufferRange) : size;
             ov = r.kind == Resource::StorageBuffer && r.is_written ? make_overlay(range.address, size, &ov_offset, false)
-                                                                    : find_overlay(range.address, size, &ov_offset);
+                                                                    : find_overlay(range.address, read_size, &ov_offset);
             if (ov && r.kind == Resource::StorageBuffer && r.is_written) {
                 note_overlay_written(range.address, kWrittenByCompute);
                 if (log_state_ && range.size <= 64 && (small_state_.size() < 32 || small_state_.count(range.address))) {
@@ -10778,14 +11432,24 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         const bool cacheable = src == reinterpret_cast<const void*>(range.address) && range.size &&
                                !(r.kind == Resource::StorageBuffer && r.is_written);
         VkDeviceSize mirror_offset = 0;
-        const Mirror* mir = !ov && cacheable && r.kind == Resource::StorageBuffer ? mirror(range.address, range.size, &mirror_offset)
+        VkBuffer snapshot_buffer = VK_NULL_HANDLE;
+        VkDeviceSize snapshot_offset = 0;
+        const uint8_t* snapshot_data = nullptr;
+        const VkDeviceSize snapshot_size = std::min<VkDeviceSize>(range.size, limits.maxStorageBufferRange);
+        if (!ov && snapshot_read && !gather_mixed(range.address, snapshot_size, &snapshot_buffer, &snapshot_offset, &snapshot_data)) {
+            return skipped("mixed SSBO snapshot failed");
+        }
+        const Mirror* mir = !ov && !snapshot_buffer && cacheable && r.kind == Resource::StorageBuffer ? mirror(range.address, range.size, &mirror_offset)
                                                                                   : nullptr;
-        if (vigilar_nan_ && !ov && r.kind == Resource::StorageBuffer && range.address && range.size)  // DEPURACIÓN
+        if (vigilar_nan_ && !ov && !snapshot_buffer && r.kind == Resource::StorageBuffer && range.address && range.size)
             note_partial_read(r.is_written ? "un compute (SSBO escrito)" : "un compute", range.address, size);
         const char* from = "staging";  // DEPURACIÓN (read_after_dispatch)
         if (ov) {
             from = "overlay";
             buffers.push_back({ov->buffer, ov_offset, size});
+        } else if (snapshot_buffer) {
+            from = "snapshot";
+            buffers.push_back({snapshot_buffer, snapshot_offset, snapshot_size});
         } else if (mir) {
             from = "espejo";
             buffers.push_back({mir->buffer, mirror_offset, range.size});
@@ -10806,6 +11470,19 @@ void Executor::dispatch(const cmd::Dispatch& v) {
                 writebacks.push_back({a.data, range.address, static_cast<size_t>(size)});
             buffers.push_back({a.buffer, a.offset, size});
         }
+        if (trace_face_remap && r.kind == Resource::StorageBuffer && r.cbuf_index == kComputeDriverBank &&
+            r.cbuf_offset == kComputeStorageBase + 16 && range.address && range.size) {
+            // The shader masks each S1 word to 22 bits and indexes 12-byte entries in S0.
+            // Snapshot both views so the first bad input can be assigned to the upload or the guest.
+            face_remap = buffers.back();
+            mkdir("/storage/emulated/0/NieR-volcados", 0775);
+            std::ofstream guest(remap_file + ".guest.bin", std::ios::binary);
+            guest.write(reinterpret_cast<const char*>(range.address), face_remap.range);
+            guest.close();
+            NVN_LOG("normal remap: %s guest=%s source=%s address=%#llx map_bytes=%llu sums_bytes=%llu\n",
+                    remap_file.c_str(), guest ? "saved" : "failed", from, (unsigned long long)range.address,
+                    (unsigned long long)face_remap.range, (unsigned long long)sb.storage[0].size);
+        }
         if (read_after_) {  // DEPURACIÓN (read_after_dispatch): lo que recibe de verdad, para registrarlo tras ejecutarse
             char b[32];
             const bool driver_bank = r.cbuf_index == kComputeDriverBank;
@@ -10818,7 +11495,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             else
                 snprintf(b, sizeof b, "ssbo c%u[0x%x]", r.cbuf_index, r.cbuf_offset);
             read_inputs.push_back({b, src == driver ? 0 : range.address, range.size, from,
-                                   r.kind == Resource::UniformBuffer ? 16u : 4u, buffers.back()});
+                                   r.kind == Resource::UniformBuffer ? 16u : 4u, buffers.back(), snapshot_data});
             if (ov && r.kind == Resource::StorageBuffer && r.is_written && read_after_size(range.size))
                 read_ranges.push_back({range.address, range.size});
         }
@@ -10888,6 +11565,10 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         begin();
     }
     if (!read_ranges.empty()) read_after_dispatch(*cs, x, y, z, read_ranges, read_inputs);  // DEPURACIÓN
+    if (face_remap.buffer) {
+        dump_gpu_buffer(face_remap, face_remap.range, remap_file + ".gpu.bin");
+        begin();
+    }
 }
 
 bool Executor::blit(Texture& t, const VkRect2D& crop, VkImage dst, VkFormat format, VkExtent2D extent,
@@ -10927,6 +11608,8 @@ bool Executor::blit(Texture& t, const VkRect2D& crop, VkImage dst, VkFormat form
     }
     const VkExtent2D size{static_cast<uint32_t>(t.desc.width), static_cast<uint32_t>(t.desc.height)};
     const VkExtent2D viewport{static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)};
+    if (t.desc.width > 0 && t.desc.height > 0)  // (the shape the game itself renders at: wider when it took the aspect ratio)
+        g_output_aspect.store(static_cast<float>(t.desc.width) / static_cast<float>(t.desc.height), std::memory_order_relaxed);
     VkExtent2D out;
     VkOffset2D at;
     picture_rect(extent, &out, &at);
@@ -10935,7 +11618,11 @@ bool Executor::blit(Texture& t, const VkRect2D& crop, VkImage dst, VkFormat form
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
     }
-    if (fsr_ok && x0 == 0 && y0 == 0 && fsr::record(cmd, view(t, TextureViewDesc{}, false), size, viewport, dst, format, out, at))
+    // The picture filter (filters.h), when one is chosen: FSR and the blit then take its copy.
+    VkImage src = t.image;
+    VkImageView src_view = view(t, TextureViewDesc{}, false);
+    filters::apply(cmd, src_view, t.vk_format, size, src, src_view);
+    if (fsr_ok && x0 == 0 && y0 == 0 && fsr::record(cmd, src_view, size, viewport, dst, format, out, at))
         return true;
     VkImageBlit b{};
     b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -10944,8 +11631,7 @@ bool Executor::blit(Texture& t, const VkRect2D& crop, VkImage dst, VkFormat form
     b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     b.dstOffsets[0] = {at.x, at.y, 0};
     b.dstOffsets[1] = {at.x + static_cast<int32_t>(out.width), at.y + static_cast<int32_t>(out.height), 1};
-    vkCmdBlitImage(cmd, t.image, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
-                   VK_FILTER_LINEAR);
+    vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
     return true;
 }
 
@@ -11480,6 +12166,54 @@ long available_kb() {
     return kb;
 }
 }  // namespace
+
+// memory_saver: with the phone short of memory (an 8 GB Dimensity after two or three hunts: 300-500 MB free, then Android's
+// low memory killer), the GPU copies of textures nothing asked for in the last 20 seconds go, and so do the mirrors no
+// submit read in the last second. The texels are still in the game's memory: the next use makes the image again and
+// uploads it, as the first time (a short hitch when coming back to them instead of the game getting killed). Anything
+// the GPU wrote stays. Checked every two seconds, only below the line.
+void Executor::trim_memory() {
+    if (frame_ < trim_frame_ || !NVN_FLAG("memory_saver")) return;
+    trim_frame_ = frame_ + 60;
+    constexpr long kBelowKb = 800 * 1024;
+    const long kb = available_kb();
+    if (kb < 0 || kb > kBelowKb) return;
+    std::vector<Texture*> idle;
+    g_textures.find_if([&](const void*, Texture& t) {
+        if (t.image && t.memory.memory && t.storage && t.uploaded && !t.gpu_written && t.gpu_bytes >= (256u << 10) &&
+            t.used_frame + 600 < frame_)
+            idle.push_back(&t);
+        return false;
+    });
+    uint64_t texture_bytes = 0;
+    for (Texture* t : idle) {
+        texture_bytes += t->gpu_bytes;
+        retire_texture(*t);
+        // A new serial, as after nvnTextureInitialize: the views of the old image go with it in reap_retired, and the
+        // next use makes new ones. Not uploaded: whatever asks for it uploads all of it.
+        t->serial = next_texture_serial();
+        t->uploaded = false;
+        t->level_hash_image = VK_NULL_HANDLE;
+    }
+    const uint64_t done = completed_.load(std::memory_order_acquire);
+    uint64_t mirror_bytes = 0;
+    for (auto it = mirrors_.begin(); it != mirrors_.end();)
+        if (it->second.used_frame + 30 < frame_ && it->second.used_submit <= done) {
+            const uint64_t bytes = it->second.size * (it->second.direct ? Mirror::kVersions : 1);
+            mirror_bytes += bytes;
+            mirror_bytes_ -= bytes;
+            destroy_mirror(it->second);
+            it = mirrors_.erase(it);
+        } else {
+            ++it;
+        }
+    if (idle.empty() && !mirror_bytes) return;
+    static int logged = 0;
+    if (logged++ < 40)
+        NVN_LOG("low on memory (%ld MB free): let go of %zu idle textures (%llu MB) and %llu MB of mirrors\n", kb / 1024,
+                idle.size(), static_cast<unsigned long long>(texture_bytes >> 20),
+                static_cast<unsigned long long>(mirror_bytes >> 20));
+}
 
 // La pipeline de la clave si el precalentado ya la creó. Si la está creando ahora, se espera como mucho 20 ms (crearla aquí
 // costaría lo mismo); si no llega, la crea el ejecutor y el hilo tira la suya. En cualquier otro caso se anota que la
@@ -12017,6 +12751,13 @@ void Executor::profile_frame() {
         prof_lost_.clear();
         prof_merged_ = prof_merged_parts_ = prof_merged_bytes_ = prof_partial_patched_ = prof_split_ = 0;
     }
+    if (prof_gather_ || prof_gather_capped_ || prof_gather_reused_)  // every merge ends the pass: this shows what they cost
+        NVN_LOG("perfil overlays: %.1f vertex stream copies per frame (%.1f streams, %.1f KB; each one ends the "
+                "pass), %.1f reused, %.1f skipped by the cap%s\n",
+                prof_gather_ / double(period), prof_gather_streams_ / double(period), prof_gather_bytes_ / 1024.0 / double(period),
+                prof_gather_reused_ / double(period), prof_gather_capped_ / double(period),
+                !gather_vertex_streams_ ? " (no_gather_vertex_streams)" : "");
+    prof_gather_ = prof_gather_streams_ = prof_gather_bytes_ = prof_gather_capped_ = prof_gather_reused_ = 0;
     prof_overlay_new_bytes_ = prof_overlay_reused_bytes_ = prof_compactions_ = prof_compact_wait_us_ = prof_compact_copy_us_ = 0;
     prof_partial_ = 0;
     memset(prof_reads_, 0, sizeof prof_reads_);
@@ -12277,6 +13018,7 @@ void Executor::dump_frame(Texture* presented) {
         NVN_LOG("traza del frame %llu (pedida por el detector)\n", static_cast<unsigned long long>(trace_frame_));
     }
     if (frame_ % 30 == 0) {  // ¿piden una traza?
+        refresh_probe_hide();
         const char* data = getenv("NIER_DATA");
         std::string flag = std::string(data ? data : "/sdcard/NieR") + "/trazar";
         const bool lequal = access((std::string(data ? data : "/sdcard/NieR") + "/profundidad_lequal").c_str(), F_OK) == 0;
@@ -12313,6 +13055,7 @@ void Executor::dump_frame(Texture* presented) {
     if (log_state_ && frame_ % 30 == 0 && !small_state_.empty()) log_small_state("cada 30 frames");
     frame_targets_.clear();
     frame_uploads_.clear();
+    if (frame_ == trace_frame_) volumes_dumped_.clear(), volume_seq_ = 0;
     if (frame_ % 300 == 0)  // los args de frames viejos ya no sirven
         for (auto it = culled_draws_.begin(); it != culled_draws_.end();)
             it = frame_ - it->second.frame > 2 ? culled_draws_.erase(it) : std::next(it);
@@ -12585,6 +13328,12 @@ void next_frame() {
     note_max(g_drop_stats.run_max_ns, g_executor.frame_run_ns_);
     g_last_frame_run_ns.store(g_executor.frame_run_ns_, std::memory_order_relaxed);
     g_executor.frame_run_ns_ = 0;
+    if (g_executor.probe_hidden_ && g_executor.frame_ % 120 == 0)
+        NVN_LOG("HUD probe: hid %u of %u draws this frame\n", g_executor.probe_hidden_, g_executor.probe_draw_);
+    g_executor.probe_hidden_ = 0;
+    g_executor.probe_total_ = g_executor.probe_draw_;
+    g_executor.end_hud_frame();
+    g_executor.probe_draw_ = 0;
     g_executor.frame_++;
     g_executor.profile_frame();
 }
@@ -12607,6 +13356,10 @@ void wait_idle() {
 
 // Aspect ratio (Display → Aspect ratio, live), like Eden's: the picture in the largest rectangle of that shape that fits
 // the screen, centred, black around it. 16:9 is the game's own; stretch fills the screen as before.
+// A shape other than 16:9 is drawn at that shape: the game's camera takes it (loader/game_frame.cpp), so 21:9 sees more
+// to the sides instead of a stretched 16:9, and the interface is narrowed back to its own shape (hud_parts.h).
+std::atomic<float> g_picture_aspect{16.0f / 9.0f};
+std::atomic<float> g_output_aspect{16.0f / 9.0f};
 void picture_rect(VkExtent2D screen, VkExtent2D* out, VkOffset2D* at) {
     float aspect = 16.0f / 9.0f;
     if (NVN_FLAG("aspect_4_3")) aspect = 4.0f / 3.0f;
@@ -12615,6 +13368,10 @@ void picture_rect(VkExtent2D screen, VkExtent2D* out, VkOffset2D* at) {
     else if (NVN_FLAG("aspect_stretch")) aspect = 0.0f;
     *out = screen;
     *at = {};
+    if (screen.width && screen.height) {
+        const float shape = static_cast<float>(screen.width) / static_cast<float>(screen.height);
+        g_picture_aspect.store(aspect > 0.0f ? aspect : shape, std::memory_order_relaxed);
+    }
     if (aspect <= 0.0f || !screen.width || !screen.height) return;
     const float shape = static_cast<float>(screen.width) / static_cast<float>(screen.height);
     if (shape > aspect + 0.01f) out->width = std::max(1u, static_cast<uint32_t>(std::lround(screen.height * aspect)));
@@ -12630,3 +13387,11 @@ bool blit_to_swapchain(Texture& texture, const VkRect2D& crop, VkImage image, Vk
 std::mutex& vk_queue_mutex() { return g_queue_mutex; }
 
 }  // namespace nvn
+
+// The loader's wide camera (loader/game_frame.cpp): the shape the picture is shown at, and the game's frame's
+extern "C" __attribute__((visibility("default"))) float nnsdk_picture_aspect() {
+    return nvn::g_picture_aspect.load(std::memory_order_relaxed);
+}
+extern "C" __attribute__((visibility("default"))) float nnsdk_output_aspect() {
+    return nvn::g_output_aspect.load(std::memory_order_relaxed);
+}

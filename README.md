@@ -77,8 +77,8 @@ about the app itself are always welcome in the issues; just please don't share o
    that folder.
 4. Choose a **data folder**: where the port keeps your saves, the shader cache, `log.txt` and its settings. It can be any
    folder (*New folder here* makes one), or the game folder itself if you'd rather keep everything together.
-5. Press **Start game**. From then on the app starts the game directly; to change either folder, switch on
-   *Change folder* in the settings panel (see below) or open the app twice in a row (within ten seconds). Changing the
+5. Press **Start game**. From then on the app starts the game directly; to change either folder, open the app
+   twice in a row (within ten seconds). Changing the
    data folder copies your saves and settings to the new one (the old copy stays until you delete it).
 
 **Two copies on one phone.** A clone of the app (or the AnTuTu / Ludashi build next to the normal one) can play Local Play
@@ -95,15 +95,11 @@ benchmark first if you have it (same package name). Build one yourself with
 Saves, the shader cache and `log.txt` are written into the data folder. The first time you visit each place the game
 may stutter while its shaders are translated and compiled; they are cached for the next time.
 
-## Controls and the settings panel
+## Controls and settings
 
 - **Controllers are read by position.** Whatever is printed on them, the bottom face button is B, the right one A, the
   top one X and the left one Y, as on the game's own console. That goes for a handheld's built-in controls and for any
   pad over USB or Bluetooth (a DualSense, for example).
-- **Settings panel.** Swipe in from the right edge of the screen (the system's back gesture, the one that shows an arrow)
-  and a panel slides out over the game. It has a switch for the FPS counter (your choice is remembered) and *Change
-  folder*, which brings the folder screen back the next time you open the app. The same swipe, a tap outside the panel
-  or a few seconds without touching it hide it again.
 - **Touch controls.** A full controller on the screen, laid out like a traditional one: both sticks, the D-pad, A B X Y,
   L R ZL ZR, − and +, and L3 / R3 (also a short tap on a stick, without moving it). A finger can slide from one button to
   the next. The right stick is hidden by default: dragging on the game (camera swipe) turns the camera instead. A tap that
@@ -118,14 +114,22 @@ may stutter while its shaders are translated and compiled; they are cached for t
     cut to the control's shape or in its own shape, where only the picture itself takes touches. A stick's picture is
     its knob, and its shape is its base's. Buttons and the menu also get a shape (circle, rounded square, square), an
     icon and your own label, and buttons *Tap to hold* (a tap keeps it pressed until the next tap). *Add* makes a new button and *Copy as a new button* another of a console button;
-    both are combos, so a controller button can fire them too. *Grid* shows a grid and snaps what you drag to it.
+    both are touch-only buttons. *Grid* shows a grid and snaps what you drag to it.
   - *Export layout* / *Import layout:* the whole touch layout in a `.zip` (`layout.json` and the pictures), to keep or
     to share; places are fractions of the screen, so it fits another phone.
-  - *Combos:* up to eight. Each presses several buttons at once (A+X, say, or a stick direction: LS↑ holds the left
-    stick all the way up), from its own button on the screen and, if you
-    choose one, from a controller button or a pair of them (L3, −+R…). One of a single button is called *Button n* and
-    looks like that button; one of several, *Combo n*. Under *Controller → Added buttons and combos* each can also get
-    any key of a controller or a keyboard.
+  - *Added buttons:* up to eight, made with *Add* or *Copy as a new button* in the layout editor. Each presses one or
+    several buttons at once (A+X, say, or a stick direction: LS↑ holds the left stick all the way up) when you touch it.
+    One of a single button is called *Button n* and looks like that button; one of several, *Combo n*. They are for the
+    touch screen only; a controller button that does the same is a *custom binding* (under *Controller*).
+  - Android's Back (the button, or the swipe from the left edge) always opens the settings, as in other emulators, so
+    they stay reachable with the on-screen controls off. A controller's own Back key is −.
+  - *Haptic feedback* (under Controller): the game's vibration on the controller's motors, with a *Strength* from 0
+    (off) to 200 % (100 is as the game asks) and a *Test vibration* button. Needs a controller Android can vibrate; with
+    two motors (Android 12 and up) the game's low band goes to the first and the high band to the second.
+  - *Custom bindings* (under Controller): *+ Add button / combo* makes a binding of the controller's own, up to sixteen:
+    pick the console buttons it presses, then any key of a controller or a keyboard and/or a pair of controller buttons
+    (L3 + R3…) that fires it. They are kept apart from the touch layout and never drawn on the screen. Bindings set on
+    added buttons by an older version are copied here the first time it runs.
   - *Controller:* the sticks' dead zone, how far an analog trigger travels before it is ZL / ZR, and where the right stick
     is read from. *By controller* picks Z/RZ or RX/RY from the axes each pad says it has, with triggers on LTRIGGER /
     RTRIGGER, BRAKE / GAS or Z/RZ, so Xbox, DualSense and generic pads all work. The log says what it chose for each pad.
@@ -154,6 +158,9 @@ with adb); changing that setting in the menu moves it into the ini.
 | `dock_mode` | Docked mode: the game believes it's on the dock (1080p TV picture, about twice the pixels, and the controls as player 1's Pro Controller). For strong GPUs. Read at start-up. |
 | `no_dynamic_resolution`, `dynres_wide` | Settings → Resolution → Dynamic resolution. Standard (neither): when the GPU can't finish a frame in time the scene goes down in steps to 73 % of the base resolution, starting at full. Wide (`dynres_wide`): nine steps down to 50 %, starting at the lowest after every load and climbing while the GPU keeps up, for weak phones that sit at the floor of the standard range (from a fork by Yamiel78). Off (`no_dynamic_resolution`): always the base. Live. |
 | `no_fsr` | Plain linear scaling to the screen instead of FSR 1. Live. |
+| `filter` | Picture filter over the finished frame, before it's scaled to the screen: 1 Game Clarity, 2 Cinematic, 3 Vivid, 4 Competitive, 5 Adaptive Sharpen, 6 Filmic, 7 Arcade, 8 Retro CRT, 9 Upscale Sharp, 10 Pixel Clean, 11 Anime Edge (Settings → Resolution → Picture filter; off by default, nothing runs then). Live. |
+| `filter_strength` | The filter's strength, 0 to 100 (65 by default; the menu has Light 35, Medium 65, Strong 100). Live. |
+| `no_quest_loader_ui` | No Quest Loader section in the MOD UI (reload, quests on and off, exporter); with no quests, the Quest Loader doesn't run at all. Next start. |
 | `no_hud_frametime`, `no_hud_cpu`, `no_hud_gpu`, `no_hud_ram`, `no_hud_shaders` | Performance overlay lines under the FPS counter (Settings → Picture → Performance overlay), all on unless switched off here, each on its own: frame time and 1 % low, the game's CPU use, GPU load (where the phone lets apps read it: kgsl or `/sys/kernel/gpu`), the game's RAM and the phone's, pipelines being built. With any on, the counter is a small box that also shows the real fps under frame generation. Live. |
 | `sync_astc` | On Mali (BC textures stored as ASTC), a big texture level that isn't in the ASTC cache yet is encoded by a background thread instead of inside the frame, and drawn from its next smaller mip until it's ready (a moment of blur instead of a freeze, the first time a monster's or effect's textures load). This switch encodes them in the frame, as before. Live. |
 | `no_robust` | On Mali, robust buffer access is on by default: a shader reading past the end of a buffer gets 0 instead of a GPU page fault (`GROUP_ERROR_FATAL` in the log), which on Mali drops the whole batch of work and leaves black or magenta screens. This turns it off (Settings → Debug → Driver workarounds). `robusto` turns it on on other GPUs. At start-up. |
@@ -241,7 +248,7 @@ Settings, under **Multiplayer** in the settings panel (saved as text files in th
 |---|---|---|
 | Matchmaking key | `hub_key` | Players with the same key only see each other's hubs; empty, public. Only its SHA-256 is sent. |
 | Hub servers | `hub_servers` | One `host[:port]` per line; `#` in front keeps it in the list switched off. Missing: the default. `off`: none. |
-| Search hosts | `hub_hosts` | Other phones' `IP[:port]`, asked directly for their hub (same Wi-Fi, or a forwarded port). |
+| Search hosts | `hub_hosts` | Other phones' `IP[:port]`, asked directly for their hub (one the search doesn't find, or a forwarded port). Phones on the same Wi-Fi or hotspot find each other's hubs without it: the search broadcasts a probe to UDP port 39511, and a hub with the same matchmaking key answers. |
 | Port | `hub_port` | The port a created hub listens on for direct joins, TCP and UDP (default 39510, 0 off). |
 
 The hub servers' protocol is the one documented in MHGU for Android's `server/`; the client here is this port's own
@@ -357,7 +364,17 @@ The Lua scripting for mods, PC mod import (resource and Lua mods, zip, rar and 7
 for blood splashes turning into big patches and some collision particles drawn hugely magnified come from
 [yun-wulian](https://github.com/yun-wulian)'s fork, [yun-wulian/mhrise-recomp](https://github.com/yun-wulian/mhrise-recomp)
 (its commits up to 2026-11-22, merged with their history). Their NVN/Vulkan resource work behind those fixes came
-with it.
+with it. From their later work (to 2026-11-30): Lua hooks on methods that share one entry with a plain return, the
+touch controls refresh rate setting, the app declared as a game to Android, the fix for draws skipped while their
+shader translates (taken here for the passes not drawn every frame, so the common case stays smooth), and the reuse of
+mixed vertex copies behind their Narwa and Buddy Plaza fix (here for this renderer's vertex gathering).
+
+The picture filters are the ReShade-style presets of [Strikebull12](https://github.com/Strikebull12)'s
+[Winlator Ludashi Plus](https://github.com/Strikebull12/winlator_ludashi_plus) (MIT), from its `window_postfx.frag`,
+run here as a compute pass (`shaders/filters.comp`).
+
+Custom quests use the file format of Fexty's [Quest Loader](https://github.com/Fexty12573/RiseQuestLoader) and load
+the way it loads them (written again here on the Lua runtime, not its code).
 
 Textures as ASTC converts BC2/BC3 blocks whose alpha is a single value straight to ASTC, without the encoder, after the
 same idea in GameNative's Mesa wrapper (MIT), and encodes the other big ones on the GPU as they load, as that wrapper's
@@ -384,9 +401,8 @@ CPU y este proyecto reimplementa el SDK de la consola y la API gráfica NVN sobr
   Las partidas y la caché de shaders se guardan en esa misma carpeta.
 - Funciona en móviles en general: Adreno (driver de Qualcomm o Turnip), Mali (driver de ARM o PanVK), Xclipse y
   PowerVR. Empezó como el port de IamWilmar para la Retroid Pocket 5 y la Flip 2.
-- Los mandos se leen por posición, por USB o Bluetooth, y hay controles táctiles con editor. Deslizando un dedo desde el borde derecho de
-  la pantalla sale un panel de ajustes, con el interruptor del contador de FPS y el de volver a elegir la
-  carpeta. Con la carpeta ya elegida, la app abre el juego directamente.
+- Los mandos se leen por posición, por USB o Bluetooth, y hay controles táctiles con editor. Con la carpeta ya elegida, la app abre el juego
+  directamente; para cambiarla, abre la app dos veces seguidas (en menos de diez segundos).
 - Proyecto de fans, gratis (las donaciones son opcionales y no desbloquean nada), sin relación con el fabricante de la consola ni
   con Capcom.
 
@@ -403,6 +419,18 @@ Settings → **Mods & cheats** does the same from the app: **Add a mod (.zip)** 
 finds the `romfs`/`cheats` folders inside, or a bare `natives/...` tree), and each mod gets an on/off row and can be
 removed. `exefs` patches aren't used.
 
+PC resource mods are converted to the Switch game's formats when they're added, whether loose (`natives/STM/...`) or
+packed for Fluffy Mod Manager (`re_chunk_000.pak.patch_00y.pak`). A `.pak` that isn't in a `romfs` folder is checked
+against the game first: one holding Switch game files goes in as it is, and when its files tell neither way the app
+asks whether it's a PC or a Switch mod. Converted mods and those get the patch numbers
+after the game's own, renumbered at each start so they never clash. A `.pak` only keeps hashes of its file names, so the
+first `.pak` mod downloads the PC game's file list (`mhrisePC.list`, from the
+[MonsterHunterRiseModding](https://github.com/mhvuze/MonsterHunterRiseModding) wiki) into the data folder; without
+internet, put that file there yourself. Prefabs and other RSZ files (`.pfb`, `.user`, `.scn`, `.rcol`) get the Switch
+game's class CRCs where the PC ones differ (from the file they replace, or the game's files of that kind nearby, by
+the file list): a weapon prefab with stale ones leaves the game stuck when equipping the
+weapon, or black after *Continue*. PC mods added before this need adding again to get that.
+
 ### Lua scripts
 
 Builds with the Lua runtime (the releases; `LUA_LAB=1` in [Building](#building)) also run REFramework-style Lua mods:
@@ -414,6 +442,11 @@ own windows, and so do **L3 + R3** on a controller (REFramework's own shortcut; 
 hotkey sets another, up to three buttons) and the **MOD** touch control, which shows up with scripts installed (Edit
 layout moves it, changes its look or hides it like any other control); Debug → **Lua / TDB** shows what the scripts did at start-up. This is
 [yun-wulian](https://github.com/yun-wulian)'s work (see Credits).
+
+The `reframework` folders (`autorun`, `data`, `images`, `fonts`, `quests`) are made when the game starts, so a mod
+never finds one missing. A script that opens files the PC way, by a path from the game's folder
+(`io.open("reframework/data/x.json")`, as many do instead of `json`/`fs`), gets the same file here: a write makes any
+folder it needs, and a read also looks in the mods' own `reframework` folders.
 
 The imgui table has REFramework's whole list of widgets except its draw lists, font loading and ImGuizmo (tables,
 menus, child windows, list boxes, color edits, drag_float2-4, scrolling, style colors…). A call a script makes that
@@ -427,6 +460,25 @@ MIT) work too: its `d2d` Lua API (`register`, text and `Font`/`measure`, rectang
 lines, circles and ovals, pies and rings, `Image` from a mod's `reframework/images`, `surface_size`) is written again
 here on the MOD UI's overlay, so the plugin's Windows DLL isn't needed (an import skips it). Text uses the MOD UI's
 font at the size asked; a font file a mod brings isn't loaded.
+
+Custom quests made for Fexty's **Quest Loader** ([RiseQuestLoader](https://github.com/Fexty12573/RiseQuestLoader))
+load without the plugin: the port reads the same files, `reframework/quests/*.json` (and `reframework/data/quests`,
+where some monster mods put theirs), adds each quest to the game when the scripts start, and puts it on the quest
+counter's list for its rank and stars. A quest with the ID of one of the game's replaces it (as Quest Loader's
+replacement quests do), and the custom spawns in `quests/spawn/stage` work too. Quest mods go in **Mods & cheats →
+Custom quests → Quest Loader**: add quest files (one or several), an archive or a folder, and each import becomes a
+pack in `<data>/quests/<pack>`. Every `.json` is sorted by what it holds: a quest (a `QuestID` with its `QuestData` or
+`QuestText`) goes to the pack, a spawn (`Map` and `Setters`) to its `spawn/stage`, wherever it was in the archive, and
+any other `.json` is left out. A pack turns on or off whole, or quest by quest, as the checkboxes of Quest Loader's
+window do, and can be removed; changes there apply the next time the game starts. The MOD UI has the plugin's window
+too, as a **Quest Loader** section: Reload Quests, each quest on or off at once (saved for the menu and the next
+start), and the Quest Exporter, which saves one of the game's quests, or all of them, as quest files in
+`<data>/exported_quests` (the text in the game's current language). It can be turned off in the menu (`no_quest_loader_ui`);
+then nothing of it runs unless there are quests. Quests a monster mod ships in its own
+`quests` folder load with that mod (**Add a mod**). A quest's text follows the language the game is
+set to in its options, else the file's fallback language. A quest
+for a monster that only a PC `.pak` adds won't run. The log and Lua / TDB say how many quests were added (`Quest
+Loader:`).
 
 ### Cheats
 

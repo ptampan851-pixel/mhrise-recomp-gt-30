@@ -90,6 +90,7 @@ struct Texture {
     // cada frame: un draw que no se dibuje uno de ellos sale en el siguiente; ver las pipelines en segundo plano).
     uint64_t rt_frame = 0;
     uint64_t gpu_write_frame = 0;  // last executor frame the GPU wrote it (any way)
+    uint64_t used_frame = 0;       // last executor frame anything asked for its image (memory_saver)
     uint32_t returned = 0;         // times its level 0 went back to its memory (linear: the CPU reads it, executor.cpp)
     bool rt_recurring = false;
     bool storage_image = false;  // la imagen se creó con STORAGE: se puede enlazar como imagen (ejecutor)
@@ -258,6 +259,9 @@ bool ensure_translated(ProgramStage& stage);
 int translate_or_queue(ProgramStage& stage);
 // A compute stage with optimize_pending: its spirv-opt translation if the background thread has it (program.cpp).
 void take_optimized(ProgramStage& stage);
+// A texture or image of this shader, read from c<cbuf_index>[cbuf_offset], is bound with an integer format: noted for
+// the translations from the next start (nvnshader::Options::integer_handles). false if it was known already.
+bool note_integer_texture(uint64_t print, uint32_t cbuf_index, uint32_t cbuf_offset);
 // Precarga (program.cpp): el hilo que traduce los shaders al fijarlos le pasa al ejecutor cada compute traducido, para
 // crear su pipeline antes del primer dispatch (la toma warm_take).
 void prefetch_compute_pipeline(const ProgramStage& stage);

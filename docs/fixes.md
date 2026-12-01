@@ -49,6 +49,13 @@ after dynamic shadows, subgroups, GPU occlusion culling and the read-back buffer
 GEQUAL instead of EQUAL. Cut-out meshes rely on EQUAL to skip the pixels their pre-pass discarded. Replaced by
 `fast_depth`, which only changes meshes drawn in the pre-pass without a pixel shader.
 
+**Some textures and objects black, and only deleting the data folder's files fixed it** (every GPU, worst on a slow first start).
+The pipeline guard marks each pipeline while the driver builds it, and a mark still there at the next start was taken for
+the driver dying, so that pipeline (and every one with its vertex shader and formats) went to `pipeline_skip.txt` and its
+draws were left out for good. A run swiped away from recent apps or killed by the low memory killer in the middle of a
+long first-start warm-up left marks too. Now only a run Android says ended in a native crash (or gives no reason) counts;
+the skip list's version went up, so lists with such false entries are dropped once.
+
 **Things drawn black, and the hunter black on character select** (Qualcomm's driver 512.863, Adreno 730/725).
 That driver rejects pipelines: those that index texture arrays (bindless arrays are off by default there), and those
 containing Eden's unused variable-pointer helper (uncalled functions are now removed). See
@@ -134,6 +141,11 @@ mixed each time. It's now one continuous queue (`audio_cola.h`).
 
 - **Two copies on one phone couldn't join each other.** They shared a console user and a UDP port. Now each data
   folder is its own user (`user_id.txt`); a busy port makes the second copy bind its own and map it (`ldn_net`).
+- **Everyone dropped from local play when one phone left the app for a moment.** The port parks the game while the
+  app is paused (another app, the notification shade, a call), as a Switch suspends it. In a network that stopped its
+  answers to the others: a host away 41 s lost all three players, one paused 11 s lost the session. In a local play
+  network the game now runs on in the background, unseen and unheard (`ActivityState::keep_running`, set by `ldn`),
+  and tells the game it still has the focus. The log also says why a player left or the host was lost.
 - **Touch layout sometimes not saved.** It now saves when editing finishes and again with `commit()` when the app
   pauses.
 - **Game files and data:** the game folder holds only `exefs`, `romfs` and the DLC. Saves, logs, the cache and

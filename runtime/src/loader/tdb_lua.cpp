@@ -2,6 +2,7 @@
 #include "loader/application_lua.h"
 #include "loader/imports.h"
 #include "loader/live_read.h"
+#include "loader/rise_build.h"
 #include "loader/lua_explorer.h"
 #include "loader/lua_data.h"
 #include "loader/lua_frame_gc.h"
@@ -10,6 +11,7 @@
 #include "loader/lua_values.h"
 #include "loader/mod_ui.h"
 #include "loader/nso.h"
+#include "loader/quest_loader.h"
 #include "loader/tdb71.h"
 #include "loader/tls.h"
 #include <algorithm>
@@ -330,10 +332,10 @@ int find_type(lua_State *L) {
 
 // Switch 16.0.1 main. Verified on-device against the live TDB and the managed
 // vtable entries for PlayerManager.awake/start/onDestroy/update.
-constexpr size_t update_rva = 0x5b79bbc, instance_rva = 0x2629f0,
-                 find_rva = 0x2b9b9c;
-constexpr size_t update_method = 225661, instance_method = 222817,
-                 find_method = 225669;
+constexpr size_t update_rva = rise::build::kPlayerUpdateRva,
+                 instance_rva = 0x2629f0, find_rva = 0x2b9b9c;
+constexpr size_t update_method = rise::build::kPlayerUpdateMethod,
+                 instance_method = 222817, find_method = 225669;
 struct PlayerProbe {
   const Module &main;
   Tdb tdb;
@@ -498,6 +500,20 @@ bool load_scripts(lua_State *L, const fs::path &directory) {
   }
   return ok;
 }
+// Quest Loader's quests go in before the scripts, which may look them up
+void add_quests(lua_State *L, const fs::path &framework) {
+  std::string message;
+  bool ok = false;
+  mod_lua::set_loading_script("quest_loader");
+  try {
+    ok = mod_lua::load_quests(L, framework, message);
+  } catch (const std::exception &e) {
+    message = std::string("Quest Loader: ") + e.what();
+  }
+  mod_lua::set_loading_script({});
+  if (!message.empty())
+    report(message.c_str(), !ok);
+}
 bool initialize_resident(const Module &main, const fs::path &directory,
                          bool run = true) {
   auto &tdb = *resident_metadata;
@@ -553,6 +569,8 @@ bool initialize_resident(const Module &main, const fs::path &directory,
     open_live_read(L, *resident_frame);
   mod_lua::select_event_state(L, &resident_gc);
   mod_lua::watch_missing_calls(L);
+  if (run && resident_frame)
+    add_quests(L, directory.parent_path());
   return !run || load_scripts(L, directory);
 }
 
@@ -630,6 +648,7 @@ void on_player_update(uintptr_t context, uintptr_t manager) {
           p.main.addr(update_rva) - p.encoded(update_method), true});
       open_live_read(resident_vm.get(), *resident_frame);
       mod_lua::install_app_entries(p.main, *resident_metadata);
+      add_quests(resident_vm.get(), p.script.parent_path());
       load_scripts(resident_vm.get(), p.script.parent_path() / "autorun");
       auto live = p.script.parent_path() / "live";
       if (fs::exists(live))
@@ -663,6 +682,13 @@ void on_player_update(uintptr_t context, uintptr_t manager) {
           (resident_vm && lua_getstack(resident_vm.get(), 0, &activation))) {
         p.pending.fetch_or(pending);
         return;
+      }
+      if (auto *old = resident_vm.get()) {  // (Quest Loader's quests out of the game's dictionary first)
+        if (lua_getglobal(old, "__quest_loader_unload") == LUA_TFUNCTION) {
+          if (lua_pcall(old, 0, 0, 0) != LUA_OK)
+            lua_pop(old, 1);
+        } else
+          lua_pop(old, 1);
       }
       mod_lua::reset_callbacks();
       mod_lua::select_event_state(nullptr, nullptr);
