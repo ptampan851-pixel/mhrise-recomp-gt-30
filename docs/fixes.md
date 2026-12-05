@@ -73,6 +73,17 @@ operations are on with PanVK (`short_subgroups`).
 **Magenta clothes.** Texture streaming chooses mips from GPU-written data. With `use_return` on, everything the GPU
 writes comes back and the mips load. It's off by default because of its cost.
 
+**Monster and gathering icons off to the right on the detailed map** (Display → HUD shape → Original, any shape but
+16:9). `snow.gui.GuiQuestMapDetailWindow.updateMapPos` works out the map's corner, `MapLeftTopPos`, as if the 1920 wide
+canvas covered the whole wider window: `(x + 240) * 1920 / 2400` at 20:9, so every icon placed from it
+(`convertToDetailMapPos`) sat about 100 units right while the map picture stayed put. Found by dumping the window's
+fields at both HUD shapes: only that corner differed. The corner is put back after each `updateMapPos`
+(`loader/map_fix.cpp`); the minimap and the start menu's map were always right. Stretched doesn't need it.
+
+**HUD layout editor with no frames in dock mode.** At a wide shape the docked window is 1920 wide with fewer lines
+(1920x864 at 20:9), and the editor only took the game's interface at 720 or 1080 lines. It now takes any interface
+target at least 1280x720 and as wide as 16:9.
+
 ## Hangs and crashes
 
 **GPU hang while mining or attacking** (Dimensity 8300, Mali-G615). Breadcrumbs pointed at compute shader
@@ -146,6 +157,11 @@ mixed each time. It's now one continuous queue (`audio_cola.h`).
   answers to the others: a host away 41 s lost all three players, one paused 11 s lost the session. In a local play
   network the game now runs on in the background, unseen and unheard (`ActivityState::keep_running`, set by `ldn`),
   and tells the game it still has the focus. The log also says why a player left or the host was lost.
+- **A client dropped while loading into the host's quest** (Mali-G57). Right after a load every render pass is a
+  first-time one, and those build their new pipelines in NvnSubmit so nothing drawn only once goes missing: 47 at
+  ~390 ms each, a 22 s frame. The game sends nothing while its frame is stuck, and the host's game gave up on the
+  client. In a network those builds now stop at 200 ms a frame and the rest go to the background threads
+  (`kOneShotBudgetUs`).
 - **Touch layout sometimes not saved.** It now saves when editing finishes and again with `commit()` when the app
   pauses.
 - **Game files and data:** the game folder holds only `exefs`, `romfs` and the DLC. Saves, logs, the cache and

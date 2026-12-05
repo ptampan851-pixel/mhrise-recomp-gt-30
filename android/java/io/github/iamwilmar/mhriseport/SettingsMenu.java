@@ -211,16 +211,16 @@ final class SettingsMenu {
     private void buildDisplay() {
         if (hudLayout == null) hudLayout = new HudLayout(ini, folder);
         header(tr("HUD layout", "HUD 布局"));
-        toggle(tr("Move HUD and windows", "自定义 HUD 与窗口位置"), tr("Lets you move and resize pieces of the game's interface: health, the item bar, the "
-                + "minimap, a menu's window. Each screen keeps its own layout: a hunt, the village, each menu.",
-                "允许移动并缩放游戏界面的各部分：体力、道具栏、小地图、菜单窗口等。狩猎、村庄与各菜单各自保存布局。"),
+        toggle(tr("Move HUD and windows", "自定义 HUD 与窗口位置"), tr("Lets you move and resize parts of the game's interface on their own: HP, the party list, "
+                + "the item bar, the minimap, the chat, the menu's window and more. Each part keeps its place wherever it shows.",
+                "允许单独移动并缩放游戏界面的各部分：体力、队伍、道具栏、小地图、聊天、菜单窗口等。每个部分在任何画面都保持同一位置。"),
                 () -> hudLayout.enabled() ? 1 : 0, v -> hudLayout.setEnabled(v == 1));
-        action(tr("Drag to edit", "拖动编辑"), tr("A dashed frame over each piece on the screen: drag it with one finger, size it with two or with − and +. "
-                + "Open it on the screen you want to change.", "屏幕上每个部分显示一个虚线框：单指拖动，双指或 − / + 缩放。请在要修改的画面中打开。"), () -> {
+        action(tr("Drag to edit", "拖动编辑"), tr("A named frame over each part on the screen: drag it with one finger, size it with two or with − and +. "
+                + "Open it where the part shows (a menu's window: with that menu open).", "屏幕上每个部分显示一个带名称的框：单指拖动，双指或 − / + 缩放。请在该部分显示时打开（菜单窗口需先打开对应菜单）。"), () -> {
             dialog.dismiss();
             activity.editHud();
         });
-        action(tr("Reset the layout", "重置布局"), tr("Every piece back to where the game puts it, on every screen.", "所有画面的所有部分恢复为游戏默认位置。"), () -> {
+        action(tr("Reset the layout", "重置布局"), tr("Every part back to where the game puts it.", "所有部分恢复为游戏默认位置。"), () -> {
             hudLayout.resetAll();
             build();
         });
@@ -273,6 +273,14 @@ final class SettingsMenu {
                         + "(until then the picture is widened from 16:9 in the village and quests).", "默认 16:9，长屏两侧留黑。其他选项按该比例绘制游戏：21:9 或铺满屏幕可看到更宽的视野，HUD 与菜单保持原有比例并贴靠各自一侧。立即生效（更宽的视野在村庄或任务中生效）。"),
                 new String[] {tr("Default (16:9)", "默认（16:9）"), tr("Force 4:3", "强制 4:3"), tr("Force 21:9", "强制 21:9"), tr("Force 16:10", "强制 16:10"), tr("Stretch to screen", "铺满屏幕")},
                 new String[] {null, "aspect_4_3", "aspect_21_9", "aspect_16_10", "aspect_stretch"});
+        exclusive(tr("HUD shape", "HUD 形状"),
+                tr("How the game fills an aspect ratio other than 16:9. Original: the game renders at that shape and shows more "
+                        + "of the world at the sides, with the HUD and menus at their own shape. Stretched: the game's 16:9 picture "
+                        + "and its HUD are stretched out to the edges together. Takes effect on the next start.",
+                        "使用 16:9 以外的宽高比时游戏如何填满画面。原始比例：游戏按该比例渲染，两侧可见更多场景，HUD 与菜单保持原有比例。"
+                        + "拉伸：游戏的 16:9 画面连同 HUD 一起拉伸至边缘。下次启动生效。"),
+                new String[] {tr("Original", "原始比例"), tr("Stretched", "拉伸")},
+                new String[] {null, "hud_stretch"});
         flag(tr("Expand into the cutout", "使用摄像头挖孔区域"),
                 tr("Use the strip beside the camera cutout too, as in Eden and Azahar. Off: Android keeps the picture clear "
                         + "of it. With a wider aspect ratio or Stretch, On shows the picture right to the edge. Takes "
@@ -416,6 +424,16 @@ final class SettingsMenu {
                         + "big fights. Applies at once.", "粒子、烟雾等半透明特效的绘制分辨率。游戏默认已降低，继续调低会使特效变模糊，同时减轻大型战斗的 GPU 负载。立即生效。"),
                 new String[] {tr("Game's", "游戏默认"), tr("One step lower", "降低一级"), tr("Two steps lower", "降低两级")},
                 new String[] {null, "effects_lower", "effects_lowest"});
+        exclusive(tr("Other hunters (experimental)", "其他猎人（实验性）"),
+                tr("In multiplayer, what's drawn of the other players and their buddies. No effects: without their attack "
+                        + "and skill effects. Simple: like Frontier's simple team display, each hunter a figure in their "
+                        + "player colour with their name, each Palico a cat's head and each Palamute a dog's. Only the "
+                        + "picture changes: they play and hit as before. Applies at once.",
+                        "多人游戏中其他玩家及其随从的显示方式。无特效：不显示其攻击和技能特效。"
+                        + "简易：类似 Frontier 的简易队伍显示，猎人显示为玩家颜色的人形标记并带有名字，随从猫显示为猫头，随从犬显示为狗头。"
+                        + "仅影响画面，其他玩家的行动与攻击照常。立即生效。"),
+                new String[] {tr("Full", "完整"), tr("No effects", "无特效"), tr("Simple", "简易")},
+                new String[] {null, "other_hunters_no_effects", "other_hunters_hidden"});
         flag(tr("Ambient occlusion (experimental)", "环境光遮蔽（实验性）"),
                 tr("The soft darkening where things meet (the game's geometry AO). Off: flatter look, less GPU work. "
                         + "Applies at once.", "在物体接触处添加柔和的暗部。关闭后画面更平，GPU 负载更低。立即生效。"),
@@ -425,18 +443,6 @@ final class SettingsMenu {
                         + "which can give a few more FPS, mostly on Adreno. Grass and leaves keep the game's own test so "
                         + "they don't turn into solid cards. Applies at once.", "在颜色绘制时提前剔除被遮挡的像素，部分 Adreno 设备可提升帧率。草木保留游戏的深度测试。立即生效。"),
                 "fast_depth", false);
-        flag(tr("Skip depth pre-pass (experimental)", "跳过深度预渲染（实验性）"),
-                tr("Doesn't draw the scene's depth pre-pass; the colour pass does the depth work itself. Can save several "
-                        + "ms of GPU time on a weak GPU. May break things that read the depth early: missing or flickering "
-                        + "objects, wrong fog or shadows. Grass and leaves may disappear. If anything looks wrong, turn it "
-                        + "off. Off by default. Applies at once.", "不绘制场景的深度预渲染，由颜色绘制自行完成深度。在较弱的 GPU 上可节省数毫秒。可能导致物体缺失或闪烁、雾和阴影异常，草木可能消失。若画面异常请关闭。默认关闭，立即生效。"),
-                "skip_prepass", false);
-        flag(tr("Skip blur passes (experimental)", "跳过模糊处理（实验性）"),
-                tr("Doesn't draw the small full-screen blur passes of the post-processing (the ones that cost about 3.5 ms on "
-                        + "a weak GPU, probably bloom or depth of field). The picture may lose glow or softness, or show wrong "
-                        + "brightness or black patches. If anything looks wrong, turn it off. Off by default. Applies at once.",
-                        "不绘制后处理中较小的全屏模糊通道（在较弱 GPU 上约占 3.5 毫秒，可能是泛光或景深）。画面可能失去光晕或柔和感，或出现亮度异常、黑块。若画面异常请关闭。默认关闭，立即生效。"),
-                "skip_post_small", false);
         header(tr("Detail", "细节"));
         flag(tr("Occlusion results", "遮挡查询结果"),
                 tr("Lets the game see which small things its GPU test found visible, so endemic life, wirebugs and some "
@@ -473,9 +479,8 @@ final class SettingsMenu {
         exclusive(tr("Texture streaming", "纹理流送"),
                 tr("How many of the largest texture sizes the game skips loading. Fewer: blurrier textures up close, less "
                         + "memory and bandwidth. Applies as textures load.", "跳过最高的若干级纹理。较小的纹理在近处更模糊，但可节省内存和带宽。加载纹理时生效。"),
-                new String[] {tr("Game's", "游戏默认"), tr("One size smaller", "缩小一级"), tr("Two sizes smaller", "缩小两级"),
-                        tr("Three sizes smaller", "缩小三级"), tr("Four sizes smaller", "缩小四级")},
-                new String[] {null, "texture_bias_1", "texture_bias_2", "texture_bias_3", "texture_bias_4"});
+                new String[] {tr("Game's", "游戏默认"), tr("One size smaller", "缩小一级"), tr("Two sizes smaller", "缩小两级")},
+                new String[] {null, "texture_bias_1", "texture_bias_2"});
         header(tr("Textures", "纹理"));
         {
             final String[] files = {null, "bindless_arrays", "no_bindless_arrays"};
@@ -677,11 +682,6 @@ final class SettingsMenu {
                     "adreno_turbo", false);
         }
         header("CPU");
-        flag(tr("Sustained performance", "持续性能模式"),
-                tr("Asks Android to hold the CPU and GPU at the highest clocks the phone can keep without overheating, while "
-                        + "the game is open. Steadier than short boosts that end in a throttle. Only works on phones that "
-                        + "support it (others ignore it). Off by default. Takes effect when you return to the game.", "请求系统在游戏前台时保持设备可长期维持的最高频率，比短时提频后降频更稳定。仅部分设备支持，不支持的设备会忽略。默认关闭，回到游戏后生效。"),
-                "sustained_perf", false);
         flag(tr("Performance hints", "性能提示"),
                 tr("Tells Android how long each frame should take and how much work it took, so it raises the clocks in "
                         + "time instead of letting them drop on every wait (Android 13 or newer). Usually a steadier pace.", "向 Android 13 及以上报告每帧的目标和实际耗时，帮助系统及时调频，使帧间隔更稳定。"),
@@ -696,10 +696,12 @@ final class SettingsMenu {
                         + "next start.", "减小缓存。内存不足 5 GB 的设备默认启用。下次启动生效。"),
                 "low_memory", false);
         flag(tr("Memory saver", "内存回收"),
-                tr("When the phone has less than 800 MB free, textures nothing has drawn for 20 seconds are let go and "
-                        + "loaded again when they're needed (a short hitch then). For phones where Android closes the game "
-                        + "after a few hunts. Applies at once.", "设备可用内存低于 800 MB 时，释放 20 秒内未使用的纹理，需要时重新加载（届时可能短暂卡顿）。适用于连续狩猎几次后游戏被系统关闭的设备。立即生效。"),
-                "memory_saver", false);
+                tr("On by default. When the phone has less than 1.5 GB free, textures nothing has drawn for about 15 seconds "
+                        + "are let go a little at a time, and under 500 MB free all of them after about 5 seconds; they load "
+                        + "again when needed (a short hitch then). For phones where Android closes the game after a few "
+                        + "hunts. The 1536 MB line can be changed with memory_saver_mb in mhr.ini. Applies at once.",
+                        "默认开启。设备可用内存低于 1.5 GB 时，约 15 秒未使用的纹理会被逐步释放；低于 500 MB 时约 5 秒后全部释放，需要时重新加载（届时可能短暂卡顿）。适用于连续狩猎几次后游戏被系统关闭的设备。可在 mhr.ini 中用 memory_saver_mb 修改 1536 MB 的阈值。立即生效。"),
+                "no_memory_saver", true);
         flag(tr("Shader warm-up", "着色器预热"),
                 tr("At start it builds the pipelines seen in earlier runs, so they don't drop frames when they appear. "
                         + "Takes effect on the next start.", "启动时编译之前用过的管线，减少它们再次出现时的卡顿。下次启动生效。"),
@@ -999,6 +1001,13 @@ final class SettingsMenu {
         }
         String next = tr(" Takes effect on the next start.", "下次启动生效。");
         note(tr("For testing drivers and sending logs. If the game looks right, leave all of this as it is.", "用于测试驱动和收集日志。画面正常时可保留默认设置。"));
+        flag(tr("Texture format lists", "纹理格式列表"),
+                tr("Tells the GPU driver which formats each texture is read as, so it can keep textures compressed in memory "
+                        + "(UBWC on Adreno, AFBC on Mali): maybe less GPU time. On by default; off is the old way, to compare the GPU time. "
+                        + "Takes effect on the next start.",
+                        "告诉 GPU 驱动每个纹理会以哪些格式读取，使其能在内存中保持压缩（Adreno 的 UBWC、Mali 的 AFBC），可能降低 GPU 耗时。"
+                        + "默认开启；关闭即旧方式，可用于对比 GPU 耗时。下次启动生效。"),
+                "no_format_lists", true);
         header(tr("HUD probe", "HUD 探测"));
         note(tr("For mapping the game's HUD: leaves out a run of the frame's draws so you can see what disappears. "
                 + "Take a trace (the capture button) to see what each numbered draw is. Needs the HUD on screen.",
@@ -2502,11 +2511,11 @@ final class SettingsMenu {
 
     // Every switch the menu has ever written as its own file, so Restore default settings clears old folders too.
     private static final String[] SWITCHES = {
-        "60fps", "adreno_turbo", "sustained_perf", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
-        "no_dynamic_state", "astc_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "bindless_arrays", "breadcrumbs",
-        "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "skip_prepass", "skip_post_small", "fps_20", "fps_25", "fps_40",
+        "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
+        "no_dynamic_state", "astc_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "stretch_16_9", "hud_stretch", "bindless_arrays", "breadcrumbs",
+        "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
         "fps_45", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",
-        "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "memory_saver", "model_detail_high", "model_detail_low", "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25",
+        "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "no_format_lists", "memory_saver", "no_memory_saver", "model_detail_high", "model_detail_low", "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25",
         "model_detail_lowest", "model_detail_min", "no_adpf", "no_af", "no_affinity", "no_ao", "no_async_shaders", "no_bindless_arrays", "no_bloom",
         "no_chromatic_aberration", "no_depth_of_field", "no_dynamic_resolution", "dynres_wide", "no_dynamic_shadows",
         "no_effect_ssr", "no_film_grain", "no_foliage_sway", "no_fps", "no_fsr", "no_fxaa", "no_god_rays",
@@ -2515,7 +2524,7 @@ final class SettingsMenu {
         "no_shuffle_qualcomm", "no_spirv_opt_brx", "no_tess", "tess_accurate", "tess_fast", "no_area", "no_deferred_clear", "no_store_ops", "no_ubwc", "no_warmup", "perf_stats", "resolution_240", "resolution_360",
         "resolution_432", "resolution_480", "resolution_576", "resolution_648", "resolution_720", "shadow_cache",
         "shadow_half", "shadow_quarter", "short_subgroups", "single_thread_pipelines", "small_object_culling",
-        "texture_bias_1", "texture_bias_2", "texture_bias_3", "texture_bias_4", "tv_mode", "ultrawide", "verbose_log", "wide_view",
+        "texture_bias_1", "texture_bias_2", "tv_mode", "ultrawide", "verbose_log", "wide_view",
     };
 
     // A number from mhr.ini within lo..hi (def when it isn't there or isn't a number)

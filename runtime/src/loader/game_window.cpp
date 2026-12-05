@@ -18,6 +18,8 @@
 namespace game_window {
 namespace {
 
+double g_shape = 0;  // (0: the game's own 16:9 window)
+
 struct Site {
     uint32_t offset;
     unsigned reg;
@@ -55,6 +57,8 @@ std::pair<int, int> fit(double shape, int w, int h) {
 }  // namespace
 
 void configure(Module& main, int width, int height) {
+    // Display → HUD shape → Stretched: the game stays 16:9 and its picture and HUD are stretched together
+    if (nnsdk::ini::on("hud_stretch")) return;
     const double shape = chosen_shape(width, height);
     if (shape <= 0 || std::fabs(shape / (16.0 / 9.0) - 1.0) < 0.005) return;
     const auto handheld = fit(shape, 1280, 720), docked = fit(shape, 1920, 1080);
@@ -68,8 +72,11 @@ void configure(Module& main, int width, int height) {
         const auto& size = s.docked ? docked : handheld;
         *reinterpret_cast<uint32_t*>(main.addr(s.offset)) = movz(s.reg, unsigned(s.width ? size.first : size.second));
     }
+    g_shape = shape;
     printf("[display] the game's window at %.3f: %dx%d handheld, %dx%d docked\n", shape, handheld.first, handheld.second,
            docked.first, docked.second);
 }
+
+double shape() { return g_shape; }
 
 }  // namespace game_window

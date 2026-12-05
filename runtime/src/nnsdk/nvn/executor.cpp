@@ -41,6 +41,7 @@
 #include <type_traits>
 #include <unordered_map>
 
+#include "nnsdk/ldn_net.h"
 #include "nnsdk/nvn/astc.h"
 #include "nnsdk/nvn/bcn.h"
 #include "nnsdk/nvn/commands.h"
@@ -1292,6 +1293,7 @@ private:
     // next load uses. Where the pipeline doesn't build, or with <data>/cpu_astc (live), it's the background encoder as
     // before. One partition only, so a few dB under astcenc on blocks with two colour regions (BC7's); the first load only.
     bool astc_on_gpu();
+    bool astc_self_test();
     bool astc_gpu_encode(const LevelLayout& lv, bcn::Kind kind, const uint8_t* blocks, const Staging::Alloc& out);
     VkDescriptorSetLayout astc_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout astc_layout_ = VK_NULL_HANDLE;
@@ -1712,30 +1714,6 @@ private:
         return true;
     }
     bool shadow_skip_logged_ = false;
-    // EXPERIMENTAL (<datos>/skip_prepass, Graphics menu): the scene's depth pre-pass (depth only, the 1280x720 depth
-    // target, one layer) is not drawn. The colour pass then does the depth work itself: its EQUAL draws become GEQUAL with
-    // depth writes on (reversed Z), as fast_depth does but writing the depth. Cut-out meshes (grass, leaves) keep EQUAL,
-    // so they don't show without their pre-pass. Anything that reads the depth between the two passes sees it empty.
-    bool skip_prepass_ = false;
-    bool prepass_skip_logged_ = false;
-    // EXPERIMENTAL (<datos>/skip_post_small, Graphics menu): the small full-screen passes at 320x180 into an R11G11B10F target
-    // (no depth) are not drawn. From the GPU profile on a Mali-G615 MC2 they are two draws costing 3.4-3.7 ms: the heavy
-    // blur of the post-processing chain (bloom or depth of field; the Switch game never reads the PC's options for them).
-    // The pass is still opened, so its target holds whatever its load op leaves.
-    bool skip_post_ = false;
-    bool post_small_logged_ = false;
-    bool small_post_pass() const {
-        if (st_.rt.depth || st_.rt.count < 1 || !st_.rt.colors[0]) return false;
-        const auto& d = st_.rt.colors[0]->desc;
-        return d.width == 320 && d.height == 180 && d.format == 0x3f && st_.rt.colors[0]->layers <= 1;
-    }
-    bool scene_prepass() const {
-        if (!st_.rt.depth || st_.rt.depth->layers > 1) return false;
-        if (st_.rt.depth->desc.width != 1280 || st_.rt.depth->desc.height != 720) return false;
-        for (int k = 0; k < st_.rt.count && k < 8; k++)
-            if (st_.rt.colors[k]) return false;
-        return st_.depth_stencil.depth_test && st_.depth_stencil.depth_write;
-    }
     VkSampleCountFlagBits rp_samples_ = VK_SAMPLE_COUNT_1_BIT;
     VkRect2D rp_area_{};          // renderArea del pase abierto
     bool rp_area_full_ = true;    // ...y si es el framebuffer entero
@@ -2531,6 +2509,13 @@ private:
     // real compile means the driver's cache didn't have it; after three of those, this session goes back to the threads.
     static constexpr uint64_t kKnownBudgetUs = 8000, kKnownSlowUs = 20000;
     uint64_t known_frame_ = UINT64_MAX, known_us_ = 0;  // (executor thread only)
+    // A pass the game didn't draw the frame before (right after a load every pass is one) makes its new pipelines here,
+    // so nothing goes missing from a picture drawn only once. On a Mali-G57 that was 47 of them, 18 s in one frame, the
+    // day a client loaded into a host's quest: the game sent nothing for 22 s and the host's game dropped it. While in a
+    // network only kOneShotBudgetUs a frame is spent that way; past it they go to the threads like the rest (a frame or
+    // a few with something missing instead of a disconnect).
+    static constexpr uint64_t kOneShotBudgetUs = 200000;
+    uint64_t oneshot_frame_ = UINT64_MAX, oneshot_us_ = 0;  // (executor thread only)
     int known_slow_ = 0;
     bool known_off_ = false;
     bool pipeline_known(uint64_t h) {
@@ -2569,6 +2554,10 @@ private:
     std::vector<hud::Piece> hud_pieces_;
     long long hud_stamp_ = -1;
     bool hud_layout_on_ = false, hud_editing_ = false, hud_target_logged_ = false;
+    // While the editor is open and has found nothing: frames so far, and the vertex shaders of the full-screen 2D draws
+    // (no depth, into a 720 or 1080 target) with how many draws each, logged once to tell why
+    uint32_t hud_empty_frames_ = 0;
+    std::map<uint64_t, uint32_t> hud_other_prints_;
     std::vector<hud::Element> hud_drawn_;  // (while the editor is open: this frame's elements, for hud_pieces.txt)
     hud::Box hud_run_;                     // the run the last element was in, and its piece (-1: none)
     int hud_run_piece_ = -1;
@@ -3732,8 +3721,6 @@ void Executor::run(const std::vector<const CommandList*>& lists) {
     skip_compaction_gs_ = !NVN_FLAG("no_gs_skip");
     log_state_ = NVN_FLAG("verbose_log");
     fast_depth_ = NVN_FLAG("fast_depth");
-    skip_prepass_ = NVN_FLAG("skip_prepass");
-    skip_post_ = NVN_FLAG("skip_post_small");
     prof_gpu_report();
     run_stamps_ = 0;
     // A la resolución dinámica se le dice que el frame cuesta lo suyo más LSFG más 2 ms de margen (con todo justo a 32 ms
@@ -4285,6 +4272,30 @@ bool Executor::ensure_image(Texture& t, VkCommandBuffer cmd) {
     // válida. Las de color sí se reinterpretan (NVN lo permite y no sabemos con qué formatos), y las comprimidas no
     // llevan UBWC: esas se quedan como estaban.
     t.mutable_format = !(depth && opt_.ubwc);
+    // Format lists (no_format_lists turns them off): a color image says which formats its views will have, so the driver can keep it compressed (UBWC on
+    // the Adreno, AFBC on the Mali); with MUTABLE and no list, both may turn compression off. Players' logs over many
+    // hours show one reinterpretation in the whole game (a 16-bit float target read as 16-bit integers) besides the
+    // storage view of an sRGB image (its UNORM). An image with only its own format drops MUTABLE altogether; a view the
+    // list doesn't have gets the image's own format (in view(), below) and is logged. Block-compressed images get no
+    // compression either way and stay as they were.
+    VkImageFormatListCreateInfo format_list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+    t.view_formats = 0;
+    const bool block = format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && format <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
+    if (t.mutable_format && !depth && !block && !NVN_FLAG("no_format_lists")) {
+        t.view_format[t.view_formats++] = format;
+        if (extended_usage) t.view_format[t.view_formats++] = storage_format(format);
+        if (format == VK_FORMAT_R16_SFLOAT) t.view_format[t.view_formats++] = VK_FORMAT_R16_UINT;
+        if (t.view_formats == 1) {
+            t.mutable_format = false;
+        } else if (!c->image_format_list) {
+            t.view_formats = 0;  // (no list without the extension: MUTABLE as before)
+        } else {
+            format_list.viewFormatCount = t.view_formats;
+            format_list.pViewFormats = t.view_format;
+            format_list.pNext = ii.pNext;
+            ii.pNext = &format_list;
+        }
+    }
     if (t.mutable_format) ii.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     if (extended_usage) ii.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -4594,6 +4605,10 @@ bool Executor::astc_on_gpu() {
                 astc_pipeline_ = VK_NULL_HANDLE;
         }
         if (module) vkDestroyShaderModule(c->device, module, nullptr);
+        if (astc_pipeline_ && !astc_self_test()) {
+            vkDestroyPipeline(c->device, astc_pipeline_, nullptr);
+            astc_pipeline_ = VK_NULL_HANDLE;
+        }
         NVN_LOG("ASTC: big levels %s\n", astc_pipeline_ ? "encoded on the GPU at load (the CPU encoder fills the cache)"
                                                          : "encoded on the CPU (the GPU encoder didn't build)");
     }
@@ -4601,6 +4616,139 @@ bool Executor::astc_on_gpu() {
 #else
     return false;  // (spirv.h from before astc_encode.comp: tools/shaders.sh adds it)
 #endif
+}
+
+// Before the GPU encoder is trusted with the game's textures: a 32x32 test picture (smooth gradients, hard edges, a few
+// flat blocks, some alpha) encoded on the GPU in a submit of its own, then decoded on the CPU and compared with the
+// original. A driver that miscompiles the shader would otherwise leave garbled textures on the screen with nothing
+// to fall back to; failing here, that phone encodes on the CPU (the background encoder, as before the GPU path).
+// The idea of testing the encoder on the phone first is from the Mesa wrapper's BCn path (GameNative's mesa, MIT).
+bool Executor::astc_self_test() {
+    VkContext* c = vk();
+    constexpr uint32_t kSize = 32, kBlocks = (kSize / 4) * (kSize / 4);
+    constexpr VkDeviceSize kTexels = kSize * kSize * 4, kOut = kBlocks * 16;
+    const VkDeviceSize align = std::max<VkDeviceSize>(c->props.limits.minStorageBufferOffsetAlignment, 256);
+    const VkDeviceSize out_at = (kTexels + align - 1) / align * align;
+    std::vector<uint8_t> picture(kTexels);
+    for (uint32_t y = 0; y < kSize; y++)
+        for (uint32_t x = 0; x < kSize; x++) {
+            uint8_t* p = &picture[(y * kSize + x) * 4];
+            const uint32_t block = (y / 4) * (kSize / 4) + x / 4;
+            if (block % 7 == 3) {  // flat
+                p[0] = 200, p[1] = 64, p[2] = 32, p[3] = 255;
+            } else if (y < kSize / 2) {  // gradients (each block's colours on one line, as one partition holds them)
+                const uint32_t t = x + y;
+                p[0] = static_cast<uint8_t>(t * 4), p[1] = static_cast<uint8_t>(255 - t * 4), p[2] = static_cast<uint8_t>(64 + t * 2);
+                p[3] = 255;
+            } else {  // an edge across each block, and alpha
+                const bool side = (x % 4) + (y % 4) >= 4;
+                p[0] = side ? 240 : 16, p[1] = side ? 220 : 40, p[2] = side ? 30 : 200;
+                p[3] = static_cast<uint8_t>(side ? 255 : 128);
+            }
+        }
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    const char* why = nullptr;
+    double mean = 0;
+    int worst = 0;
+    do {
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = out_at + kOut;
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        if (vkCreateBuffer(c->device, &bi, nullptr, &buffer) != VK_SUCCESS) { why = "no buffer"; break; }
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(c->device, buffer, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = find_memory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        void* mapped = nullptr;
+        if (vkAllocateMemory(c->device, &ai, nullptr, &memory) != VK_SUCCESS ||
+            vkBindBufferMemory(c->device, buffer, memory, 0) != VK_SUCCESS ||
+            vkMapMemory(c->device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) { why = "no memory"; break; }
+        auto* bytes = static_cast<uint8_t*>(mapped);
+        memcpy(bytes, picture.data(), kTexels);
+        memset(bytes + out_at, 0, kOut);
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
+        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pi.maxSets = 1;
+        pi.poolSizeCount = 1;
+        pi.pPoolSizes = &size;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkDescriptorSetAllocateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        si.descriptorSetCount = 1;
+        si.pSetLayouts = &astc_set_layout_;
+        if (vkCreateDescriptorPool(c->device, &pi, nullptr, &pool) != VK_SUCCESS ||
+            (si.descriptorPool = pool, vkAllocateDescriptorSets(c->device, &si, &set) != VK_SUCCESS)) { why = "no descriptor set"; break; }
+        const VkDescriptorBufferInfo in{buffer, 0, kTexels}, to{buffer, out_at, kOut};
+        VkWriteDescriptorSet wr[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        for (int k = 0; k < 2; k++) {
+            wr[k].dstSet = set;
+            wr[k].dstBinding = static_cast<uint32_t>(k);
+            wr[k].descriptorCount = 1;
+            wr[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            wr[k].pBufferInfo = k ? &to : &in;
+        }
+        vkUpdateDescriptorSets(c->device, 2, wr, 0, nullptr);
+        VkCommandBufferAllocateInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ci.commandPool = pool_;
+        ci.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ci.commandBufferCount = 1;
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (vkAllocateCommandBuffers(c->device, &ci, &cb) != VK_SUCCESS || vkCreateFence(c->device, &fi, nullptr, &fence) != VK_SUCCESS) {
+            why = "no command buffer";
+            break;
+        }
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cb, &begin);
+        const uint32_t params[3] = {kSize / 4, kSize / 4, 1};
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, astc_pipeline_);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, astc_layout_, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cb, astc_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, params);
+        vkCmdDispatch(cb, (kBlocks + 63) / 64, 1, 1);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        vkEndCommandBuffer(cb);
+        VkSubmitInfo sub{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        sub.commandBufferCount = 1;
+        sub.pCommandBuffers = &cb;
+        VkResult r;
+        {
+            std::lock_guard qlock(vk_queue_mutex());
+            r = vkQueueSubmit(c->queue, 1, &sub, fence);
+        }
+        if (r != VK_SUCCESS || vkWaitForFences(c->device, 1, &fence, VK_TRUE, 2'000'000'000ull) != VK_SUCCESS) {
+            why = "the submit didn't finish";
+            break;
+        }
+        std::vector<uint8_t> back(kTexels);
+        if (!astc::decode(bytes + out_at, kSize, kSize, back.data())) { why = "the CPU decoder failed"; break; }
+        uint64_t sum = 0;
+        for (size_t k = 0; k < kTexels; k++) {
+            const int d = std::abs(int(back[k]) - int(picture[k]));
+            sum += d;
+            worst = std::max(worst, d);
+        }
+        mean = double(sum) / double(kTexels);
+        // (one partition: a block with an edge comes out softer, but nothing near a wrong colour or a missing block)
+        if (mean > 6.0 || worst > 96) why = "the blocks it wrote are wrong";
+    } while (false);
+    if (fence) vkDestroyFence(c->device, fence, nullptr);
+    if (cb) vkFreeCommandBuffers(c->device, pool_, 1, &cb);
+    if (pool) vkDestroyDescriptorPool(c->device, pool, nullptr);
+    if (buffer) vkDestroyBuffer(c->device, buffer, nullptr);
+    if (memory) vkFreeMemory(c->device, memory, nullptr);
+    if (why)
+        NVN_LOG("ASTC: the GPU encoder's self-test failed (%s; mean error %.2f, worst %d): big levels go to the CPU\n", why,
+                mean, worst);
+    else
+        NVN_LOG("ASTC: the GPU encoder's self-test passed (mean error %.2f, worst %d)\n", mean, worst);
+    return why == nullptr;
 }
 
 // The level's texels (whole blocks) decoded into staging, and a dispatch that writes its ASTC blocks to `out`. false:
@@ -5212,6 +5360,14 @@ VkImageView Executor::view(Texture& t, const TextureViewDesc& requested, bool at
                            static_cast<bcn::Kind>(t.bcn)) ? plain : vi.format;
             }
             if (is_depth_format(want) && is_depth_format(vi.format)) want = vi.format;  // (depth widened to 32 bits: as is)
+            if (t.view_formats && std::find(t.view_format, t.view_format + t.view_formats, want) ==
+                                      t.view_format + t.view_formats) {
+                static std::set<std::pair<int, int>> told;
+                if (told.insert({t.desc.format, v.format}).second)
+                    NVN_LOG("format_lists: view 0x%x of a 0x%x texture isn't in its list, so it gets the texture's format\n",
+                            v.format, t.desc.format);
+                want = vi.format;
+            }
             if (t.mutable_format) vi.format = want;
         }
     if (storage) {
@@ -7495,6 +7651,19 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
     // En segundo plano (async_loop): la de un hilo si ya está; mientras se crea, el draw no se dibuja.
     const bool async_on = async_pipelines_ && !per_stage_keys_ && !key.skip_gs;
     bool async = async_on && rp_recurring_;
+    if (async_on && !rp_recurring_) {
+        if (oneshot_frame_ != frame_) {
+            oneshot_frame_ = frame_;
+            oneshot_us_ = 0;
+        }
+        if (oneshot_us_ >= kOneShotBudgetUs && nnsdk::ldn_net::active()) {
+            static int logged = 0;
+            if (logged++ < 8)
+                NVN_LOG("pipelines: %llu ms on a first-time pass this frame while in a network, the rest to the threads\n",
+                        static_cast<unsigned long long>(oneshot_us_ / 1000));
+            async = true;
+        }
+    }
     bool retry = false;  // el hilo no tenía su SPIR-V, o la pide un pase de una vez: aquí, como siempre
     if (async_on) {
         std::lock_guard lock(async_mutex_);
@@ -7653,6 +7822,7 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
     const uint64_t created_us =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - created_at).count();
     prof_pipeline_us_ += created_us;
+    if (!rp_recurring_ && oneshot_frame_ == frame_) oneshot_us_ += created_us;
     if (known) {
         known_us_ += created_us;
         g_drop_stats.pipelines_known.fetch_add(1, std::memory_order_relaxed);
@@ -8021,7 +8191,7 @@ void Executor::load_hud_layout(const nnsdk::ini::Values& values) {
     hud_stamp_ = stamp;
     hud_layout_on_ = nnsdk::ini::on(values, "hud_layout", false);
     const bool editing = nnsdk::ini::on(values, "hud_editing", false);
-    if (editing && !hud_editing_) hud_target_logged_ = false;  // (once each time the editor opens)
+    if (editing && !hud_editing_) hud_target_logged_ = false, hud_empty_frames_ = 0, hud_other_prints_.clear();  // (once each time the editor opens)
     hud_editing_ = editing;
     std::vector<hud::Piece> pieces;
     for (int i = 0; i < hud::kMaxPieces; i++) {
@@ -8042,12 +8212,18 @@ void Executor::move_hud_element(const cmd::Draw& d) {
     hud_restore_.matrix = nullptr;
     if (!hud_layout_on_ && !hud_editing_ && hud_squeeze_ == 1.0f) return;
     const ProgramStage* vs = st_.stages[static_cast<int>(Stage::Vertex)];
+    if (hud_editing_ && hud_empty_frames_ < 120 && vs && vs->print != hud::kUiVertexPrint && !st_.rt.depth && st_.rt.count >= 1 &&
+        st_.rt.colors[0] && (st_.rt.colors[0]->desc.height == 720 || st_.rt.colors[0]->desc.height == 1080) &&
+        hud_other_prints_.size() < 64)
+        hud_other_prints_[vs->print]++;
     if (!vs || vs->print != hud::kUiVertexPrint || st_.rt.depth || st_.rt.count < 1 || !st_.rt.colors[0]) return;
     // The game's own interface target: 1280x720 handheld, 1920x1080 docked (TV mode), and wider at another aspect
-    // ratio. Its UI shader also draws into smaller ones (icons and the minimap put together off the screen): not those.
+    // ratio: 1600x720 handheld, and docked 1920 wide with fewer lines (1920x864 at 20:9), as the game's window is never
+    // wider than 1920. Its UI shader also draws into smaller ones (icons and the minimap put together off the screen):
+    // not those.
     const uint32_t ui_w = static_cast<uint32_t>(st_.rt.colors[0]->desc.width);
     const uint32_t ui_h = static_cast<uint32_t>(st_.rt.colors[0]->desc.height);
-    if ((ui_h != 720 && ui_h != 1080) || ui_w * 9 < ui_h * 16) {
+    if (ui_w < 1280 || ui_h < 720 || ui_w * 9 < ui_h * 16) {
         if (hud_editing_ && !hud_target_logged_) {
             hud_target_logged_ = true;
             NVN_LOG("HUD editor: the interface draws into %ux%u, which isn't the screen's: those aren't moved\n", ui_w, ui_h);
@@ -8126,11 +8302,27 @@ void Executor::end_hud_frame() {
     // How much the game's frame is stretched to the picture (none when the game renders at the picture's shape itself)
     const float shape = g_picture_aspect.load(std::memory_order_relaxed) / g_output_aspect.load(std::memory_order_relaxed);
     // Only a 16:9 interface stretched over a wider picture is narrowed back; when the game fits it to the window patch's
-    // shape itself, what it draws is left as it is
-    hud_squeeze_ = !hud_ui_wide_ && std::fabs(shape - 1.0f) > 0.01f ? shape : 1.0f;
+    // shape itself, what it draws is left as it is. <data>/hud_stretch (live, Display → HUD shape → Stretched):
+    // stretched with the picture, as it was
+    hud_squeeze_ = !hud_ui_wide_ && std::fabs(shape - 1.0f) > 0.01f && !NVN_FLAG("hud_stretch") ? shape : 1.0f;
     hud_run_ = hud::Box();
     hud_run_piece_ = -1;
     hud_run_sided_ = false;
+    if (hud_editing_ && hud_drawn_.empty() && hud_empty_frames_ < 120 && ++hud_empty_frames_ == 120) {
+        // Some players see the editor with no frames at all: say what the interface was drawn with instead
+        std::vector<std::pair<uint32_t, uint64_t>> top;
+        for (auto [print, draws] : hud_other_prints_) top.push_back({draws, print});
+        std::sort(top.rbegin(), top.rend());
+        std::string list;
+        for (size_t k = 0; k < top.size() && k < 6; k++) {
+            char b[48];
+            snprintf(b, sizeof b, " %016llx (%u)", static_cast<unsigned long long>(top[k].second), top[k].first);
+            list += b;
+        }
+        NVN_LOG("HUD editor: no interface draws in 2 seconds (its shader %016llx never drawn); other 2D shaders:%s\n",
+                static_cast<unsigned long long>(hud::kUiVertexPrint), list.empty() ? " none" : list.c_str());
+    }
+    if (!hud_drawn_.empty()) hud_empty_frames_ = 120;
     if (hud_editing_ && frame_ % 6 == 0 && !hud_drawn_.empty()) {
         const std::string path = nnsdk::ini::data_dir() + "/hud_pieces.txt";
         char canvas[64];
@@ -8140,6 +8332,9 @@ void Executor::end_hud_frame() {
             fwrite(text.data(), 1, text.size(), f);
             fclose(f);
             rename((path + ".tmp").c_str(), path.c_str());
+        } else {
+            static int logged = 0;
+            if (logged++ < 3) NVN_LOG("HUD editor: can't write %s (%s)\n", path.c_str(), strerror(errno));
         }
     }
     hud_drawn_.clear();
@@ -8289,35 +8484,6 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
             shadow_skip_logged_ = true;
             NVN_LOG("shadows off (<datos>/no_shadows): skipping shadow map draws (%ux%u, %u layers)\n",
                     st_.rt.depth->desc.width, st_.rt.depth->desc.height, st_.rt.depth->layers);
-        }
-        return;
-    }
-    if (skip_prepass_ && scene_prepass()) {
-        // Not drawn. The pass is still opened (its depth clear happens there), and the cut-out meshes are remembered as
-        // fast_depth does, so the colour pass leaves them on the game's own test.
-        if (st_.stages[static_cast<int>(Stage::Fragment)]) {
-            if (cutout_meshes_.size() > 65536) cutout_meshes_.clear();
-            cutout_meshes_.insert(st_.vertex_buffers[0].address * 0x9E3779B97F4A7C15ull ^ in.index_address);
-        }
-        if (!ensure_render_pass()) {
-            skip_draw(6);  // (pass)
-            return;
-        }
-        if (!prepass_skip_logged_) {
-            prepass_skip_logged_ = true;
-            NVN_LOG("depth pre-pass off (<datos>/skip_prepass): scene pre-pass draws skipped (%ux%u depth)\n",
-                    st_.rt.depth->desc.width, st_.rt.depth->desc.height);
-        }
-        return;
-    }
-    if (skip_post_ && small_post_pass()) {
-        if (!ensure_render_pass()) {
-            skip_draw(6);  // (pass)
-            return;
-        }
-        if (!post_small_logged_) {
-            post_small_logged_ = true;
-            NVN_LOG("small post passes off (<datos>/skip_post_small): 320x180 R11G11B10F draws skipped\n");
         }
         return;
     }
@@ -9000,7 +9166,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
     if (frame_ == trace_frame_ && traced_in_list("NIER_SIN_BLEND")) st_.color.blend_enable = 0;
     if (frame_ == trace_frame_ && traced_in_list("NIER_SIN_DEPTH")) st_.depth_stencil.depth_test = false;
     if (depth_lequal_ && st_.depth_stencil.depth_func == kDepthEqual) st_.depth_stencil.depth_func = kDepthLequal;
-    if ((fast_depth_ || skip_prepass_) && st_.depth_stencil.depth_test) {
+    if (fast_depth_ && st_.depth_stencil.depth_test) {
         const uint64_t mesh = st_.vertex_buffers[0].address * 0x9E3779B97F4A7C15ull ^ d.index_address;
         if (rp_color_count_ == 0 && st_.depth_stencil.depth_write) {
             if (st_.stages[static_cast<int>(Stage::Fragment)]) {
@@ -9009,7 +9175,6 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
             }
         } else if (st_.depth_stencil.depth_func == kDepthEqual && !cutout_meshes_.count(mesh)) {
             st_.depth_stencil.depth_func = kDepthGequal;
-            if (skip_prepass_) st_.depth_stencil.depth_write = true;  // the pre-pass didn't write the depth: this pass does
         }
     }
     VkPipeline p = pipeline(d, rp_, l, rp_color_count_, rp_samples_);
@@ -12167,27 +12332,47 @@ long available_kb() {
 }
 }  // namespace
 
-// memory_saver: with the phone short of memory (an 8 GB Dimensity after two or three hunts: 300-500 MB free, then Android's
-// low memory killer), the GPU copies of textures nothing asked for in the last 20 seconds go, and so do the mirrors no
-// submit read in the last second. The texels are still in the game's memory: the next use makes the image again and
-// uploads it, as the first time (a short hitch when coming back to them instead of the game getting killed). Anything
-// the GPU wrote stays. Checked every two seconds, only below the line.
+// memory_saver (on unless <datos>/no_memory_saver): with the phone short of memory (an 8 GB Dimensity after two or three
+// hunts: 300-500 MB free, then Android's low memory killer), the GPU copies of textures nothing asked for lately go, and
+// so do the mirrors no submit read lately. The texels are still in the game's memory: the next use makes the image again
+// and uploads it, as the first time (a short hitch when coming back to them instead of the game getting killed).
+// Anything the GPU wrote stays. Two levels, by what MemAvailable says:
+//   below memory_saver_mb (mhr.ini, 1536 by default): textures idle for ~15 s, at most 160 MB a pass, oldest first, so
+//     the cost of loading them again is spread out; mirrors unread for 20 frames; looked at every 30 frames;
+//   below a third of that (never under 400 MB): textures idle for ~5 s, all of them, down to 64 KB each; mirrors unread
+//     for 10 frames; looked at every 15 frames.
 void Executor::trim_memory() {
-    if (frame_ < trim_frame_ || !NVN_FLAG("memory_saver")) return;
-    trim_frame_ = frame_ + 60;
-    constexpr long kBelowKb = 800 * 1024;
+    if (frame_ < trim_frame_ || NVN_FLAG("no_memory_saver")) return;
+    static uint64_t cfg_frame = 0;
+    static long soft_mb = 1536;
+    if (frame_ >= cfg_frame) {  // (the ini is read now and then, not at every look)
+        cfg_frame = frame_ + 300;
+        const float c = ::nnsdk::ini::number("memory_saver_mb");
+        soft_mb = c >= 600.0f ? std::min(static_cast<long>(c), 4096L) : 1536L;
+    }
+    const long hard_mb = std::max(400L, soft_mb / 3);
     const long kb = available_kb();
-    if (kb < 0 || kb > kBelowKb) return;
+    const long free_mb = kb / 1024;
+    const bool critical = kb >= 0 && free_mb <= hard_mb;
+    trim_frame_ = frame_ + (critical ? 15 : 30);
+    if (kb < 0 || free_mb > soft_mb) return;
+    const uint64_t idle_frames = critical ? 150 : 450;
+    const uint64_t min_bytes = critical ? (64u << 10) : (256u << 10);
+    const uint64_t budget = critical ? UINT64_MAX : (160ull << 20);
     std::vector<Texture*> idle;
     g_textures.find_if([&](const void*, Texture& t) {
-        if (t.image && t.memory.memory && t.storage && t.uploaded && !t.gpu_written && t.gpu_bytes >= (256u << 10) &&
-            t.used_frame + 600 < frame_)
+        if (t.image && t.memory.memory && t.storage && t.uploaded && !t.gpu_written && t.gpu_bytes >= min_bytes &&
+            t.used_frame + idle_frames < frame_)
             idle.push_back(&t);
         return false;
     });
+    std::sort(idle.begin(), idle.end(), [](const Texture* x, const Texture* y) { return x->used_frame < y->used_frame; });
     uint64_t texture_bytes = 0;
+    size_t released = 0;
     for (Texture* t : idle) {
+        if (texture_bytes >= budget) break;
         texture_bytes += t->gpu_bytes;
+        released++;
         retire_texture(*t);
         // A new serial, as after nvnTextureInitialize: the views of the old image go with it in reap_retired, and the
         // next use makes new ones. Not uploaded: whatever asks for it uploads all of it.
@@ -12195,10 +12380,11 @@ void Executor::trim_memory() {
         t->uploaded = false;
         t->level_hash_image = VK_NULL_HANDLE;
     }
+    const uint64_t mirror_idle = critical ? 10 : 20;
     const uint64_t done = completed_.load(std::memory_order_acquire);
     uint64_t mirror_bytes = 0;
     for (auto it = mirrors_.begin(); it != mirrors_.end();)
-        if (it->second.used_frame + 30 < frame_ && it->second.used_submit <= done) {
+        if (it->second.used_frame + mirror_idle < frame_ && it->second.used_submit <= done) {
             const uint64_t bytes = it->second.size * (it->second.direct ? Mirror::kVersions : 1);
             mirror_bytes += bytes;
             mirror_bytes_ -= bytes;
@@ -12207,11 +12393,11 @@ void Executor::trim_memory() {
         } else {
             ++it;
         }
-    if (idle.empty() && !mirror_bytes) return;
+    if (!released && !mirror_bytes) return;
     static int logged = 0;
-    if (logged++ < 40)
-        NVN_LOG("low on memory (%ld MB free): let go of %zu idle textures (%llu MB) and %llu MB of mirrors\n", kb / 1024,
-                idle.size(), static_cast<unsigned long long>(texture_bytes >> 20),
+    if (logged++ < 60)
+        NVN_LOG("low on memory (%ld MB free, %s): let go of %zu idle textures (%llu MB) and %llu MB of mirrors\n", free_mb,
+                critical ? "critical" : "soft", released, static_cast<unsigned long long>(texture_bytes >> 20),
                 static_cast<unsigned long long>(mirror_bytes >> 20));
 }
 
